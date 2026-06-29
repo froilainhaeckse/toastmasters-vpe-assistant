@@ -1,0 +1,15 @@
+ROLE_MAP: dict[str, str] = {
+    "Meet and Greet": "meet_and_greet",
+    "Präsident/in": "president",
+    "Humorist/in": "humorist",
+    "Moderation": "toastmaster",
+    "Zeitnehmer/in": "timer",
+    "Sprachstilbeobachtung": "grammarian",
+    "Zuhörer/in": "listener",
+    "Äh-Zähler/in": "ah_counter",
+    "Kamera": "camera",
+    "Redner/-in": "speaker",
+    "Stegreifreden-Moderation": "table_topics_master",
+    "Gesamtbewertung": "general_evaluator",
+    "Bewerter/-in": "evaluator",
+}

@@ -1,0 +1,33 @@
+# Daten-Ordner ignorieren
+data/raw/
+data/processed/
+
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Distribution / packaging
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE
+.zed/
+.vscode/
+.idea/
+
+# Type checking
+.pyrightconfig.json
+
+# Lock files (optional – depends on workflow)
+uv.lock

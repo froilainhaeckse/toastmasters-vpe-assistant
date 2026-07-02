@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
+from datetime import date as Date
 
 _NS = uuid.UUID("a1b2c3d4-e5f6-7890-abcd-ef1234567890")
 
@@ -13,11 +14,16 @@ def _stable_id(*parts: str) -> str:
 @dataclass
 class Member:
     name: str
-    status: str = "Active"
+    status: str = "Active Member"
+    join_date: Date | None = None
 
     @property
     def id(self) -> str:
         return _stable_id(self.name)
+
+    @property
+    def is_active(self) -> bool:
+        return self.status != "Inactive Member"
 
 
 @dataclass
@@ -30,6 +36,10 @@ class RoleEntry:
     @property
     def id(self) -> str:
         return _stable_id(self.date, self.role, self.member_name)
+
+    @property
+    def member_id(self) -> str:
+        return _stable_id(self.member_name)
 
 
 @dataclass

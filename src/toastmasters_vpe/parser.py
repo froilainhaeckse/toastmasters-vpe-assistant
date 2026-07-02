@@ -124,14 +124,12 @@ def parse_members_list(file_path: str) -> List[Member]:
         # Status-Logik:
         # Da wir die Mitgliederliste parsen, sind das per Definition aktive Mitglieder
         parent_row = name_element.find_parent("tr")
-        status = "Active"
+        status = "Active Member"
 
         if parent_row:
-            # Beispiel: EasySpeak hat oft eine CSS-Klasse wie 'gensmall' für Status-Infos
-            # Hier müsstest du ggf. kurz schauen, wie dein HTML genau aussieht
             status_element = parent_row.find("span", class_="gensmall")
             if status_element and "Inactive" in status_element.get_text():
-                status = "Inactive"
+                status = "Inactive Member"
 
         if clean_name:
             members.append(Member(name=clean_name, status=status))

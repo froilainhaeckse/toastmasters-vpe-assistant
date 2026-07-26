@@ -1,82 +1,108 @@
-import os
+import csv
 import re
-from datetime import datetime
-from typing import List
-
-import pandas as pd
-from bs4 import BeautifulSoup
+from dataclasses import asdict, is_dataclass
+from datetime import date, datetime
+from html import unescape
+from typing import Any, List
 
 from .models import Member
 
 
-def parse_roles(html_content):
-    soup = BeautifulSoup(html_content, "html.parser")
+_TAG_RE = re.compile(r"<[^>]+>")
+_TABLE_RE = re.compile(
+    r'<table[^>]*class="forumline"[^>]*>(?P<body>.*?)</table>',
+    re.IGNORECASE | re.DOTALL,
+)
+_ROW_RE = re.compile(r"<tr[^>]*>(?P<body>.*?)</tr>", re.IGNORECASE | re.DOTALL)
+_CELL_RE = re.compile(r"<t[dh][^>]*>(?P<body>.*?)</t[dh]>", re.IGNORECASE | re.DOTALL)
+_PROFILE_LINK_RE = re.compile(
+    r'<a[^>]*href="[^"]*mode=viewprofile[^"]*"[^>]*>(?P<name>.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+_STATUS_RE = re.compile(
+    r'<span[^>]*id="email_status_[^"]*"[^>]*>(?P<status>.*?)</span>',
+    re.IGNORECASE | re.DOTALL,
+)
 
-    # 1. Datum aus dem Kopfbereich ziehen (als Fallback, falls Spalten-Datums fehlen)
-    # Sucht nach [Name - DD MMM. YY] im Titel
-    title_span = soup.find("span", class_="smalltitle")
+
+def _strip_html(value: str) -> str:
+    text = _TAG_RE.sub(" ", value)
+    text = unescape(text)
+    text = text.replace("\xa0", " ")
+    return " ".join(text.split())
+
+
+def parse_roles(html_content: str) -> list[dict[str, str]]:
+    title_match = re.search(
+        r'<span class="smalltitle">\[(?P<title>.*?)\]</span>',
+        html_content,
+        re.IGNORECASE | re.DOTALL,
+    )
     meeting_date = "Unbekannt"
-    if title_span:
-        match = re.search(r"(\d{2}\s\w{3}\.\s\d{2})", title_span.text)
+    if title_match:
+        match = re.search(r"(\d{2}\s\w{3}\.\s\d{2})", _strip_html(title_match.group("title")))
         if match:
             meeting_date = match.group(1)
 
-    tables = soup.find_all("table", {"class": "forumline"})
-    if not tables:
-        return pd.DataFrame()
+    all_data: list[dict[str, str]] = []
 
-    all_data = []
-
-    for table in tables:
-        rows = table.find_all("tr")
+    for table_match in _TABLE_RE.finditer(html_content):
+        rows = list(_ROW_RE.finditer(table_match.group("body")))
         if not rows:
             continue
 
-        # 2. Datum aus den Tabellen-Headern (<th>) extrahieren
-        # Dies ist der entscheidende Teil für dein HTML
-        header_row = rows[0]
-        headers = header_row.find_all("th")
-        # Wir erstellen eine Liste der Daten pro Spalte, beginnend ab Spalte 1
-        column_dates = [h.get_text(strip=True) for h in headers[1:]]
+        header_cells = [
+            _strip_html(cell.group("body"))
+            for cell in _CELL_RE.finditer(rows[0].group("body"))
+        ]
+        if not header_cells or header_cells[0] != "Name":
+            continue
 
-        # 3. Zeilen durchlaufen
-        for row in rows[1:]:
-            cols = row.find_all("td")
-            if len(cols) > 1:
-                rolle = cols[0].get_text(strip=True)
+        column_dates = header_cells[1:]
 
-                # Wir gehen durch die Zellen mit den Mitgliedern (ab Spalte 1)
-                for i, col in enumerate(cols[1:]):
-                    # Wenn die Spalte ein Datum hat, nutzen wir es, sonst den Fallback
-                    date_for_col = (
-                        column_dates[i] if i < len(column_dates) else meeting_date
-                    )
+        for row_match in rows[1:]:
+            cols = [cell.group("body") for cell in _CELL_RE.finditer(row_match.group("body"))]
+            if len(cols) <= 1:
+                continue
 
-                    parsed_date = parse_date(date_for_col)
-                    iso_date = parsed_date.isoformat() if parsed_date else date_for_col
-                    links = col.find_all("a", class_="genmed")
-                    for link in links:
-                        raw_name = link.get_text(strip=True)
-                        clean_name = re.sub(r"^\d+\s*", "", raw_name).rstrip("√").strip()
+            role = _strip_html(cols[0])
+            for index, col in enumerate(cols[1:]):
+                date_for_col = column_dates[index] if index < len(column_dates) else meeting_date
+                parsed_date = parse_date(date_for_col)
+                iso_date = parsed_date.isoformat() if parsed_date else date_for_col
+
+                for link in _PROFILE_LINK_RE.finditer(col):
+                    raw_name = _strip_html(link.group("name"))
+                    clean_name = re.sub(r"^\d+\s*", "", raw_name).rstrip("√").strip()
+                    if clean_name:
                         all_data.append(
                             {
                                 "Datum": iso_date,
-                                "Rolle": rolle,
+                                "Rolle": role,
                                 "Mitglied": clean_name,
                             }
                         )
 
-    return pd.DataFrame(all_data)
+    return all_data
 
 
 _DE_MONTHS = {
-    "Jan.": "Jan", "Feb.": "Feb", "Mär.": "Mar", "Apr.": "Apr",
-    "Mai":  "May", "Jun.": "Jun", "Jul.": "Jul", "Aug.": "Aug",
-    "Sep.": "Sep", "Okt.": "Oct", "Nov.": "Nov", "Dez.": "Dec",
+    "Jan.": "Jan",
+    "Feb.": "Feb",
+    "Mär.": "Mar",
+    "Apr.": "Apr",
+    "Mai": "May",
+    "Jun.": "Jun",
+    "Jul.": "Jul",
+    "Aug.": "Aug",
+    "Sep.": "Sep",
+    "Okt.": "Oct",
+    "Nov.": "Nov",
+    "Dez.": "Dec",
 }
 
 
-def parse_date(date_str: str) -> datetime.date:
+def parse_date(date_str: str) -> date | None:
     normalized = date_str
     for de, en in _DE_MONTHS.items():
         normalized = normalized.replace(de, en)
@@ -88,50 +114,55 @@ def parse_date(date_str: str) -> datetime.date:
     return None
 
 
-def export_to_csv(data, output_path):
-    # Wenn data bereits ein DataFrame ist (von parse_roles), direkt speichern
-    if isinstance(data, pd.DataFrame):
-        data.to_csv(output_path, index=False)
+def export_to_csv(data: list[Any], output_path: str) -> None:
+    if not data:
+        return
+
+    first_item = data[0]
+    if isinstance(first_item, dict):
+        fieldnames = list(first_item.keys())
+        rows = data
     else:
-        # Wenn es eine Liste von Pydantic-Modellen ist (wie vermutlich bei Mitgliedern)
-        df = pd.DataFrame([item.model_dump() for item in data])
-        df.to_csv(output_path, index=False)
+        rows = []
+        for item in data:
+            if hasattr(item, "model_dump"):
+                rows.append(item.model_dump())
+            elif is_dataclass(item):
+                rows.append(asdict(item))
+            else:
+                rows.append(vars(item))
+        fieldnames = list(rows[0].keys())
+
+    with open(output_path, "w", newline="", encoding="utf-8") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 def clean_member_name(name: str) -> str:
-    # 1. Anführungszeichen entfernen
     name = name.replace('"', "").strip()
-    # 2. Alles ab dem ersten Komma entfernen (Titel wie ACG, ALB etc.)
     name = re.split(r",", name)[0]
     return name.strip()
 
 
 def parse_members_list(file_path: str) -> List[Member]:
-    with open(file_path, "r", encoding="utf-8") as f:
-        soup = BeautifulSoup(f, "html.parser")
+    with open(file_path, "r", encoding="utf-8") as file:
+        html_content = file.read()
 
-    members = []
+    matches = list(_PROFILE_LINK_RE.finditer(html_content))
+    members: list[Member] = []
 
-    # Suche alle Elemente, die den Namen enthalten.
-    # In easySpeak sind Namen oft in einem span mit der Klasse 'gen'
-    # innerhalb eines Links, der zum Profil führt.
-    for name_element in soup.find_all(
-        "a", href=lambda x: x and "mode=viewprofile" in x
-    ):
-        raw_name = name_element.get_text(strip=True)
+    for index, match in enumerate(matches):
+        raw_name = _strip_html(match.group("name"))
         clean_name = clean_member_name(raw_name)
+        if not clean_name:
+            continue
 
-        # Status-Logik:
-        # Da wir die Mitgliederliste parsen, sind das per Definition aktive Mitglieder
-        parent_row = name_element.find_parent("tr")
-        status = "Active Member"
-
-        if parent_row:
-            status_element = parent_row.find("span", class_="gensmall")
-            if status_element and "Inactive" in status_element.get_text():
-                status = "Inactive Member"
-
-        if clean_name:
-            members.append(Member(name=clean_name, status=status))
+        next_start = matches[index + 1].start() if index + 1 < len(matches) else len(html_content)
+        section = html_content[match.end():next_start]
+        status_match = _STATUS_RE.search(section)
+        status_text = _strip_html(status_match.group("status")) if status_match else "Member"
+        status = "Inactive Member" if "Inactive" in status_text else "Active Member"
+        members.append(Member(name=clean_name, status=status))
 
     return members

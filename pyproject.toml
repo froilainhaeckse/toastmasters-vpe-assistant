@@ -3,11 +3,7 @@ name = "toastmasters-vpe-assistant"
 version = "0.1.0"
 requires-python = ">=3.12"
 description = "VPE Assistant for Toastmasters"
-dependencies = [
-    "pydantic",
-    "beautifulsoup4",
-    "pandas",
-]
+dependencies = []
 
 [build-system]
 requires = ["setuptools>=61"]

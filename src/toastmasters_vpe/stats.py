@@ -2,12 +2,43 @@ from datetime import date, timedelta
 
 
 class MemberStats:
-    def __init__(self, member, role_entries):
+    def __init__(self, member, role_entries, as_of_date: date | None = None):
         self.member = member
-        self.role_entries = role_entries
+        self.as_of_date = as_of_date or date.today()
+        # Upcoming sign-ups are planning data, not participation history.
+        self.role_entries = [
+            entry
+            for entry in role_entries
+            if date.fromisoformat(entry.date) <= self.as_of_date
+        ]
 
     def count(self, role_key: str) -> int:
         return sum(1 for e in self.role_entries if e.role_key == role_key)
+
+    def has_role(self, role_key: str) -> bool:
+        return any(entry.role_key == role_key for entry in self.role_entries)
+
+    def role_dates(self, role_key: str) -> list[date]:
+        return sorted(
+            date.fromisoformat(entry.date)
+            for entry in self.role_entries
+            if entry.role_key == role_key
+        )
+
+    def first_role_date(self, role_key: str) -> date | None:
+        dates = self.role_dates(role_key)
+        if not dates:
+            return None
+        return dates[0]
+
+    def last_role_date(self, role_key: str) -> date | None:
+        dates = self.role_dates(role_key)
+        if not dates:
+            return None
+        return dates[-1]
+
+    def first_speech_date(self) -> date | None:
+        return self.first_role_date("speaker")
 
     def last_seen(self) -> date | None:
         if not self.role_entries:
@@ -18,11 +49,33 @@ class MemberStats:
         last = self.last_seen()
         if not last:
             return None
-        return max((date.today() - last).days, 0)
+        return (self.as_of_date - last).days
 
     def roles_last_days(self, days: int) -> int:
-        cutoff = date.today() - timedelta(days=days)
+        cutoff = self.as_of_date - timedelta(days=days)
         return sum(1 for e in self.role_entries if date.fromisoformat(e.date) >= cutoff)
+
+    def distinct_role_keys(self) -> set[str]:
+        return {entry.role_key for entry in self.role_entries}
+
+    def meeting_dates(self) -> set[str]:
+        return {entry.date for entry in self.role_entries}
+
+    def meetings_last_days(self, days: int) -> int:
+        cutoff = self.as_of_date - timedelta(days=days)
+        return sum(1 for meeting_date in self.meeting_dates() if date.fromisoformat(meeting_date) >= cutoff)
+
+    def has_done_first_speech(self) -> bool:
+        return self.has_role("speaker")
+
+    def has_done_evaluator(self) -> bool:
+        return self.has_role("evaluator")
+
+    def has_done_tmod(self) -> bool:
+        return self.has_role("toastmaster")
+
+    def has_done_tt_master(self) -> bool:
+        return self.has_role("table_topics_master")
 
 
 def inactivity_score(ms: MemberStats) -> float:
@@ -32,9 +85,14 @@ def inactivity_score(ms: MemberStats) -> float:
     return max(days, 0)
 
 
-def build_member_stats(members, role_entries) -> list[MemberStats]:
+def build_member_stats(
+    members, role_entries, as_of_date: date | None = None
+) -> list[MemberStats]:
     grouped: dict[str, list] = {}
     for entry in role_entries:
         grouped.setdefault(entry.member_id, []).append(entry)
 
-    return [MemberStats(member, grouped.get(member.id, [])) for member in members]
+    return [
+        MemberStats(member, grouped.get(member.id, []), as_of_date=as_of_date)
+        for member in members
+    ]

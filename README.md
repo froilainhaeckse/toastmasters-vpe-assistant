@@ -10,19 +10,18 @@ at upcoming club meetings.
 
 The assistant reads easySpeak HTML exports from `data/raw/`:
 
-- Put member-list exports in `data/raw/Mitglieder/`. The newest file named
-  `Mitgliederliste_DDMMYYYY.html` is used as the current membership source.
+- Put member-list exports in `data/raw/Mitglieder/`. The newest eligible HTML
+  file is used as the current membership source. Filenames ending in
+  `Mitgliederliste_DDMMYYYY.html` are ordered by that date; other filenames
+  fall back to filename ordering.
 - To import registration dates, also put member-list exports containing an
   **Anmeldedatum** column in either `data/raw/` or `data/raw/Mitglieder/`.
   Their filenames must contain both `Mitgliederliste` and `Anmeldedatum`.
 - Put **Rollen nach Treffen** exports directly in `data/raw/`. Multiple
   exports are combined, and duplicate role assignments are ignored.
 
-The parser expects HTML exports, not CSV files. The repository does not record
-the exact EasySpeak menu or button sequence used to create these exports, so
-that click-by-click part still needs to be filled in for the club using the
-tool. The filename patterns and destination folders above are the parts
-enforced by the code.
+The parser expects HTML exports, not CSV files. The folder locations and
+filename filters above are enforced by the code.
 
 Running the processing step refreshes the generated files in
 `data/processed/`:

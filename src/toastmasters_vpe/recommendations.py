@@ -8,6 +8,7 @@ from datetime import date
 ROTATION_HIGH_DAYS = 180
 ROTATION_MEDIUM_DAYS = 90
 ENGAGEMENT_WINDOW_DAYS = 90
+NEW_MEMBER_WINDOW_DAYS = 365
 MAX_RECENT_ROLES = 3
 LEADERSHIP_COOLDOWN_MEETINGS = 2
 
@@ -24,8 +25,10 @@ class RoleProfile:
 @dataclass(frozen=True)
 class SuitabilityScore:
     development_priority: int
+    newcomer_priority: int
     rotation_priority: int
     engagement_adjustment: int
+    inactivity_adjustment: int
     total_score: int
 
 
@@ -184,6 +187,7 @@ def _score_summary(scoring: SuitabilityScore) -> str:
     score_summary = (
         "Eignungswert: "
         f"Entwicklung {scoring.development_priority}/3, "
+        f"Neue Mitglieder {scoring.newcomer_priority}/3, "
         f"Rotation {scoring.rotation_priority}/2"
     )
     if scoring.engagement_adjustment:
@@ -191,6 +195,11 @@ def _score_summary(scoring: SuitabilityScore) -> str:
             f", aktuelle Auslastung {scoring.engagement_adjustment} "
             f"(mehr als {MAX_RECENT_ROLES} Rollen in "
             f"{ENGAGEMENT_WINDOW_DAYS} Tagen)"
+        )
+    if scoring.inactivity_adjustment:
+        score_summary += (
+            f", fehlende aktuelle Aktivität {scoring.inactivity_adjustment} "
+            f"(keine Rolle oder geplante Rolle in {ENGAGEMENT_WINDOW_DAYS} Tagen)"
         )
     score_summary += f", gesamt {scoring.total_score}."
 
@@ -229,6 +238,21 @@ def _development_priority(member_stats, profile: RoleProfile, role_count: int) -
     return 0
 
 
+def _newcomer_priority(member_stats) -> int:
+    join_date = member_stats.member.join_date
+    if join_date is None:
+        return 0
+
+    days_since_joining = (member_stats.as_of_date - join_date).days
+    if not 0 <= days_since_joining <= NEW_MEMBER_WINDOW_DAYS:
+        return 0
+    if days_since_joining <= 90:
+        return 3
+    if days_since_joining <= 180:
+        return 2
+    return 1
+
+
 def _rotation_priority(
     days_since_same_role: int | None,
 ) -> int:
@@ -260,14 +284,20 @@ def recommend_members_for_role(
             continue
 
         total_roles = len(member_stats.role_entries)
-        if total_roles == 0 or total_roles < profile.minimum_total_roles:
+        is_recent_member = _newcomer_priority(member_stats) > 0
+        if total_roles < profile.minimum_total_roles or (
+            total_roles == 0 and not is_recent_member
+        ):
             continue
         if (
             profile.role_key == "evaluator"
-            and not _has_role_since(
-                member_stats,
-                "speaker",
-                _months_ago(member_stats.as_of_date, 24),
+            and (
+                member_stats.count("speaker") < 2
+                or not _has_role_since(
+                    member_stats,
+                    "speaker",
+                    _months_ago(member_stats.as_of_date, 24),
+                )
             )
         ):
             continue
@@ -302,18 +332,29 @@ def recommend_members_for_role(
             profile,
             prior_role_count,
         )
+        newcomer_priority = _newcomer_priority(member_stats)
         rotation_priority = _rotation_priority(
             days_since_same_role,
         )
         engagement_adjustment = -1 if recent_roles_90 > MAX_RECENT_ROLES else 0
+        inactivity_adjustment = (
+            -2
+            if total_roles > 0
+            and not member_stats.has_current_engagement(ENGAGEMENT_WINDOW_DAYS)
+            else 0
+        )
         scoring = SuitabilityScore(
             development_priority=development_priority,
+            newcomer_priority=newcomer_priority,
             rotation_priority=rotation_priority,
             engagement_adjustment=engagement_adjustment,
+            inactivity_adjustment=inactivity_adjustment,
             total_score=(
-            development_priority
-            + rotation_priority
-            + engagement_adjustment
+                development_priority
+                + newcomer_priority
+                + rotation_priority
+                + engagement_adjustment
+                + inactivity_adjustment
             ),
         )
 
@@ -374,6 +415,8 @@ def recommend_members_for_role(
         return sorted(
             recommendations,
             key=lambda item: (
+                -item.scoring.inactivity_adjustment,
+                -item.scoring.newcomer_priority,
                 -item.total_roles,
                 -item.prior_role_count,
                 item.recent_roles_90,
@@ -386,7 +429,11 @@ def recommend_members_for_role(
     return sorted(
         recommendations,
         key=lambda item: (
+            -item.scoring.inactivity_adjustment,
+            -item.scoring.development_priority,
+            -item.scoring.newcomer_priority,
             -item.suitability_score,
+            item.recent_roles_90,
             -(item.days_since_same_role if item.days_since_same_role is not None else -1),
             -(item.days_since_any_role if item.days_since_any_role is not None else -1),
             item.member_name.casefold(),
@@ -402,8 +449,10 @@ def _apply_adjacent_meeting_adjustment(
 
     scoring = SuitabilityScore(
         development_priority=recommendation.scoring.development_priority,
+        newcomer_priority=recommendation.scoring.newcomer_priority,
         rotation_priority=recommendation.scoring.rotation_priority,
         engagement_adjustment=-1,
+        inactivity_adjustment=recommendation.scoring.inactivity_adjustment,
         total_score=recommendation.scoring.total_score - 1,
     )
     rationale = _with_updated_score_summary(recommendation.rationale, scoring)

@@ -54,7 +54,11 @@ def build_contact_radar(member_stats_list) -> list[RadarContact]:
         focus_reason: str | None = None
         category_priority = 0
 
-        if days_since_last_speech is not None and days_since_last_speech > 120:
+        if (
+            days_since_last_speech is not None
+            and days_since_last_speech > 120
+            and not member_stats.has_upcoming_role()
+        ):
             category = "Reaktivierung"
             reason = (
                 f"letzte Rede am {last_speech_date.isoformat()}, "

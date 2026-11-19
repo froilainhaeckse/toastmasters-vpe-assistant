@@ -72,6 +72,21 @@ class RadarTests(unittest.TestCase):
         self.assertEqual(contacts[0].category, "Reaktivierung")
         self.assertIn("letzte Rede am", contacts[0].reason)
 
+    def test_radar_excludes_reactivation_for_members_with_upcoming_roles(self):
+        members = [Member(name="Planned Speaker")]
+        entries = [
+            role_entry("Planned Speaker", "speaker", 140),
+            role_entry("Planned Speaker", "speaker", -14),
+        ]
+
+        stats = build_member_stats(members, entries)
+        contacts = build_contact_radar(stats)
+
+        self.assertNotIn(
+            ("Planned Speaker", "Reaktivierung"),
+            [(contact.member_name, contact.category) for contact in contacts],
+        )
+
     def test_radar_next_step_reasons_match_expected_milestones(self):
         members = [
             Member(name="Evaluator Candidate"),

@@ -19,33 +19,71 @@ def role_entry(member_name: str, role_key: str, days_ago: int) -> RoleEntry:
 
 
 class RecommendationTests(unittest.TestCase):
-    def test_speaker_recommendations_favor_inactive_active_members(self):
+    def test_speaker_recommendations_deprioritize_members_without_current_engagement(self):
         members = [
-            Member(name="Ada Active"),
-            Member(name="Ben Busy"),
+            Member(name="Formerly Active"),
+            Member(name="Currently Active"),
         ]
         entries = [
-            role_entry("Ada Active", "timer", 160),
-            role_entry("Ben Busy", "timer", 10),
-            role_entry("Ben Busy", "speaker", 20),
+            role_entry("Formerly Active", "timer", 160),
+            role_entry("Currently Active", "timer", 10),
+            role_entry("Currently Active", "speaker", 20),
         ]
 
         stats = build_member_stats(members, entries)
         recommendations = recommend_members_for_role(stats, "speaker", limit=2)
 
-        self.assertEqual(recommendations[0].member_name, "Ada Active")
+        self.assertEqual(
+            [recommendation.member_name for recommendation in recommendations],
+            ["Currently Active", "Formerly Active"],
+        )
+        self.assertEqual(recommendations[1].scoring.inactivity_adjustment, -2)
 
     def test_recommendations_skip_inactive_members(self):
         members = [
             Member(name="Active Person"),
             Member(name="Inactive Person", status="Inactive Member"),
         ]
-        entries = [role_entry("Active Person", "timer", 120)]
+        entries = [role_entry("Active Person", "timer", 10)]
 
         stats = build_member_stats(members, entries)
         recommendations = recommend_members_for_role(stats, "speaker", limit=3)
 
         self.assertEqual([item.member_name for item in recommendations], ["Active Person"])
+
+    def test_speaker_recommendations_prioritize_new_members(self):
+        today = date.today()
+        members = [
+            Member(name="New Member", join_date=today - timedelta(days=30)),
+            Member(name="Longstanding Member", join_date=today - timedelta(days=700)),
+        ]
+        entries = [
+            role_entry("Longstanding Member", "timer", 10),
+        ]
+
+        stats = build_member_stats(members, entries)
+        recommendations = recommend_members_for_role(stats, "speaker")
+
+        self.assertEqual(
+            [recommendation.member_name for recommendation in recommendations],
+            ["New Member", "Longstanding Member"],
+        )
+        self.assertEqual(recommendations[0].scoring.newcomer_priority, 3)
+
+    def test_evaluator_requires_two_completed_speeches(self):
+        members = [Member(name="One Speech"), Member(name="Two Speeches")]
+        entries = [
+            role_entry("One Speech", "speaker", 20),
+            role_entry("One Speech", "timer", 10),
+            role_entry("Two Speeches", "speaker", 30),
+            role_entry("Two Speeches", "speaker", 20),
+            role_entry("Two Speeches", "timer", 10),
+        ]
+
+        stats = build_member_stats(members, entries)
+        recommendations = recommend_members_for_role(stats, "evaluator")
+
+        self.assertEqual([recommendation.member_name for recommendation in recommendations], ["Two Speeches"])
 
     def test_toastmaster_requires_speaking_evaluation_and_broad_experience(self):
         members = [
@@ -72,6 +110,7 @@ class RecommendationTests(unittest.TestCase):
         ]
         entries = [
             role_entry("Speaker", "speaker", 80),
+            role_entry("Speaker", "speaker", 70),
             role_entry("Role Holder", "timer", 100),
             role_entry("Role Holder", "grammarian", 90),
         ]
@@ -90,7 +129,7 @@ class RecommendationTests(unittest.TestCase):
             Member(name="Participated"),
             Member(name="No History"),
         ]
-        entries = [role_entry("Participated", "timer", 100)]
+        entries = [role_entry("Participated", "timer", 10)]
 
         stats = build_member_stats(members, entries)
         recommendations = recommend_members_for_role(stats, "speaker")
@@ -104,7 +143,10 @@ class RecommendationTests(unittest.TestCase):
         ]
         entries = [
             role_entry("First Evaluator", "speaker", 100),
+            role_entry("First Evaluator", "speaker", 90),
+            role_entry("First Evaluator", "timer", 10),
             role_entry("Overcommitted Evaluator", "speaker", 200),
+            role_entry("Overcommitted Evaluator", "speaker", 190),
             role_entry("Overcommitted Evaluator", "timer", 1),
             role_entry("Overcommitted Evaluator", "grammarian", 2),
             role_entry("Overcommitted Evaluator", "ah_counter", 3),
@@ -122,6 +164,27 @@ class RecommendationTests(unittest.TestCase):
         self.assertEqual(recommendations[1].scoring.engagement_adjustment, -1)
         self.assertIn("Eignungswert: Entwicklung 3/3", recommendations[0].rationale)
 
+    def test_recommendations_prioritize_development_over_role_rotation(self):
+        members = [
+            Member(name="Development Candidate"),
+            Member(name="Rotation Candidate"),
+        ]
+        entries = [
+            role_entry("Development Candidate", "speaker", 30),
+            role_entry("Development Candidate", "speaker", 20),
+            role_entry("Rotation Candidate", "speaker", 30),
+            role_entry("Rotation Candidate", "speaker", 20),
+            role_entry("Rotation Candidate", "evaluator", 200),
+        ]
+
+        stats = build_member_stats(members, entries)
+        recommendations = recommend_members_for_role(stats, "evaluator")
+
+        self.assertEqual(
+            [recommendation.member_name for recommendation in recommendations],
+            ["Development Candidate", "Rotation Candidate"],
+        )
+
     def test_evaluator_requires_a_speech_in_the_last_24_months(self):
         members = [
             Member(name="Recent Speaker"),
@@ -129,7 +192,11 @@ class RecommendationTests(unittest.TestCase):
         ]
         entries = [
             role_entry("Recent Speaker", "speaker", 700),
-            role_entry("Former Speaker", "speaker", 731),
+            role_entry("Recent Speaker", "speaker", 600),
+            role_entry("Recent Speaker", "timer", 10),
+            role_entry("Former Speaker", "speaker", 800),
+            role_entry("Former Speaker", "speaker", 790),
+            role_entry("Former Speaker", "timer", 10),
         ]
 
         stats = build_member_stats(members, entries)
@@ -242,7 +309,9 @@ class RecommendationTests(unittest.TestCase):
         members = [Member(name="Ada"), Member(name="Ben")]
         entries = [
             role_entry("Ada", "timer", 200),
+            role_entry("Ada", "speaker", 10),
             role_entry("Ben", "timer", 100),
+            role_entry("Ben", "speaker", 10),
         ]
         stats = build_member_stats(members, entries)
 
@@ -288,7 +357,10 @@ class RecommendationTests(unittest.TestCase):
         )
         stats = build_member_stats(
             [Member(name="Ada")],
-            [role_entry("Ada", "timer", 200)],
+            [
+                role_entry("Ada", "timer", 200),
+                role_entry("Ada", "speaker", 10),
+            ],
         )
 
         recommendations = build_meeting_recommendations(
@@ -316,6 +388,7 @@ class RecommendationTests(unittest.TestCase):
             [
                 role_entry("Ada", "timer", 100),
                 role_entry("Ada", "grammarian", 100),
+                role_entry("Ada", "speaker", 10),
             ],
         )
 

@@ -1,4 +1,5 @@
 import csv
+from datetime import date
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -25,6 +26,8 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("/inactivity", output)
         self.assertIn("/radar", output)
         self.assertIn("/focus", output)
+        self.assertIn("/newcomers", output)
+        self.assertIn("/development", output)
         self.assertIn("/recommendations", output)
 
     def test_default_command_runs_main_pipeline(self):
@@ -36,10 +39,10 @@ class DispatchTests(unittest.TestCase):
 
     def test_stats_command_joins_member_name(self):
         with patch.object(cli, "show_stats") as show_stats:
-            exit_code = cli.dispatch(["/stats", "Ada", "Lovelace"])
+            exit_code = cli.dispatch(["/stats", "Sample", "Member", "Alpha"])
 
         self.assertEqual(exit_code, 0)
-        show_stats.assert_called_once_with("Ada Lovelace")
+        show_stats.assert_called_once_with("Sample Member Alpha")
 
     def test_unknown_command_prints_help_and_fails(self):
         buffer = StringIO()
@@ -52,12 +55,47 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("Unknown command: /unknown", output)
         self.assertIn("Commands:", output)
 
+    def test_stats_shows_member_development_dates(self):
+        member = Member(name="Sample Member", join_date=date(2026, 1, 1))
+        entries = [
+            RoleEntry("2026-02-01", "Speaker", "speaker", "Sample Member"),
+            RoleEntry("2026-03-01", "Evaluator", "evaluator", "Sample Member"),
+            RoleEntry("2026-04-01", "TT Master", "table_topics_master", "Sample Member"),
+            RoleEntry("2026-05-01", "Toastmaster", "toastmaster", "Sample Member"),
+        ]
+        stats = build_member_stats(members=[member], role_entries=entries, as_of_date=date(2026, 9, 2))
+        buffer = StringIO()
+
+        with patch.object(cli, "_load_data", return_value=(entries, {}, [member], stats)), redirect_stdout(buffer):
+            cli.show_stats("Sample Member")
+
+        output = buffer.getvalue()
+        self.assertIn("Entry date:  01.01.2026", output)
+        self.assertIn("First speech: 01.02.2026", output)
+        self.assertIn("First evaluation: 01.03.2026", output)
+        self.assertIn("TT Master: 01.04.2026", output)
+        self.assertIn("Toastmaster: 01.05.2026", output)
+
     def test_inactivity_command_runs_without_pandas_installed(self):
         with patch.object(cli, "show_inactivity") as show_inactivity:
             exit_code = cli.dispatch(["/inactivity"])
 
         self.assertEqual(exit_code, 0)
         show_inactivity.assert_called_once_with()
+
+    def test_development_command_dispatches(self):
+        with patch.object(cli, "show_development") as show_development:
+            exit_code = cli.dispatch(["/development"])
+
+        self.assertEqual(exit_code, 0)
+        show_development.assert_called_once_with()
+
+    def test_newcomers_command_dispatches(self):
+        with patch.object(cli, "show_newcomers") as show_newcomers:
+            exit_code = cli.dispatch(["/newcomers"])
+
+        self.assertEqual(exit_code, 0)
+        show_newcomers.assert_called_once_with()
 
     def test_recommendations_command_dispatches(self):
         with patch.object(cli, "show_recommendations") as show_recommendations:
@@ -135,7 +173,7 @@ class DispatchTests(unittest.TestCase):
                     "Contact",
                     (),
                     {
-                        "member_name": "Anna",
+                        "member_name": "Focus Member One",
                         "category": "Reaktivierung",
                         "focus_reason": "153 Tage seit letzter Rede",
                     },
@@ -144,7 +182,7 @@ class DispatchTests(unittest.TestCase):
                     "Contact",
                     (),
                     {
-                        "member_name": "Hasan",
+                        "member_name": "Focus Member Two",
                         "category": "Nächster Schritt",
                         "focus_reason": "erste Rede vor 74 Tagen, keine Evaluation",
                     },
@@ -155,8 +193,8 @@ class DispatchTests(unittest.TestCase):
 
         output = buffer.getvalue()
         self.assertIn("Top outreach priorities:", output)
-        self.assertIn("1. Anna — Reaktivierung (153 Tage seit letzter Rede)", output)
-        self.assertIn("2. Hasan — Nächster Schritt (erste Rede vor 74 Tagen, keine Evaluation)", output)
+        self.assertIn("1. Focus Member One — Reaktivierung (153 Tage seit letzter Rede)", output)
+        self.assertIn("2. Focus Member Two — Nächster Schritt (erste Rede vor 74 Tagen, keine Evaluation)", output)
 
     def test_radar_outputs_grouped_sections_by_category(self):
         buffer = StringIO()
@@ -177,7 +215,7 @@ class DispatchTests(unittest.TestCase):
                     "Contact",
                     (),
                     {
-                        "member_name": "Markus Vogel",
+                        "member_name": "Test Member One",
                         "category": "Reaktivierung",
                         "display_reason": "letzte Rede 22.07.2025 (1 Rede)",
                     },
@@ -186,7 +224,7 @@ class DispatchTests(unittest.TestCase):
                     "Contact",
                     (),
                     {
-                        "member_name": "Ralf Haase",
+                        "member_name": "Test Member Two",
                         "category": "Reaktivierung",
                         "display_reason": "letzte Rede 23.09.2025 (3 Reden)",
                     },
@@ -195,7 +233,7 @@ class DispatchTests(unittest.TestCase):
                     "Contact",
                     (),
                     {
-                        "member_name": "Mark Palkow",
+                        "member_name": "Test Member Three",
                         "category": "Rollenfokus",
                         "display_reason": "23 Rollen, noch keine Rede",
                     },
@@ -204,7 +242,7 @@ class DispatchTests(unittest.TestCase):
                     "Contact",
                     (),
                     {
-                        "member_name": "Maria Kontny",
+                        "member_name": "Test Member Four",
                         "category": "Wertschätzung",
                         "display_reason": "3 Treffen, 5 Rollen in 60 Tagen",
                     },
@@ -218,9 +256,9 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("🔴 Reaktivierung (2)", output)
         self.assertIn("🟠 Rollenfokus (1)", output)
         self.assertIn("🔵 Wertschätzung (1)", output)
-        self.assertIn("Markus Vogel", output)
+        self.assertIn("Test Member One", output)
         self.assertIn("letzte Rede 22.07.2025 (1 Rede)", output)
-        self.assertIn("Mark Palkow", output)
+        self.assertIn("Test Member Three", output)
         self.assertIn("23 Rollen, noch keine Rede", output)
 
     def test_run_command_executes_member_sync_as_part_of_pipeline(self):
@@ -244,14 +282,14 @@ class DispatchTests(unittest.TestCase):
             self._write_members_export(
                 raw_members_dir / "Toastmasters - easySPEAK Europe - Berliner Redekünstler __ Mitgliederliste_01072026.html",
                 [
-                    ("Ada Lovelace", "Inactive Member"),
+                    ("Sample Member Alpha", "Inactive Member"),
                 ],
             )
             self._write_members_export(
                 raw_members_dir / "Toastmasters - easySPEAK Europe - Berliner Redekünstler __ Mitgliederliste_09072026.html",
                 [
-                    ("Ada Lovelace", "Active Member"),
-                    ("Grace Hopper", "Active Member"),
+                    ("Sample Member Alpha", "Active Member"),
+                    ("Sample Member Beta", "Active Member"),
                 ],
             )
 
@@ -259,18 +297,16 @@ class DispatchTests(unittest.TestCase):
             with open(members_csv_path, "w", newline="", encoding="utf-8") as file:
                 writer = csv.writer(file)
                 writer.writerow(["id", "name", "status"])
-                writer.writerow(["1", "Ada Lovelace", "Inactive Member"])
+                writer.writerow(["1", "Sample Member Alpha", "Inactive Member"])
 
             buffer = StringIO()
-            with patch.object(cli, "RAW_MEMBERS_DIR", raw_members_dir), patch.object(
-                cli,
-                "MEMBERS_CSV_PATH",
-                members_csv_path,
-            ), redirect_stdout(buffer):
+            with patch.object(cli, "RAW_DATA", raw_members_dir.parent), patch.object(
+                cli, "RAW_MEMBERS_DIR", raw_members_dir
+            ), patch.object(cli, "MEMBERS_CSV_PATH", members_csv_path), redirect_stdout(buffer):
                 members = cli.sync_members_from_latest_export()
 
             output = buffer.getvalue()
-            self.assertEqual([member.name for member in members], ["Ada Lovelace", "Grace Hopper"])
+            self.assertEqual([member.name for member in members], ["Sample Member Alpha", "Sample Member Beta"])
             self.assertIn("Mitgliederliste_09072026.html", output)
             self.assertIn("(+1 / -0 / ~1)", output)
 
@@ -282,24 +318,71 @@ class DispatchTests(unittest.TestCase):
                 [
                     {
                         "id": rows[0]["id"],
-                        "name": "Ada Lovelace",
+                        "name": "Sample Member Alpha",
                         "status": "Active Member",
+                        "join_date": "",
                     },
                     {
                         "id": rows[1]["id"],
-                        "name": "Grace Hopper",
+                        "name": "Sample Member Beta",
                         "status": "Active Member",
+                        "join_date": "",
                     },
                 ],
             )
 
+    def test_sync_members_merges_join_date_exports_and_adds_new_members(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            raw_data_dir = root / "data" / "raw"
+            raw_members_dir = raw_data_dir / "Mitglieder"
+            processed_dir = root / "data" / "processed"
+            raw_members_dir.mkdir(parents=True)
+            processed_dir.mkdir(parents=True)
+
+            self._write_members_export(
+                raw_members_dir / "Toastmasters - easySPEAK Europe - Berliner Redekünstler __ Mitgliederliste_09072026.html",
+                [("Sample Member Alpha", "Active Member")],
+            )
+            self._write_members_export(
+                raw_data_dir / "Toastmasters - easySPEAK Europe - Berliner Redekünstler __ Mitgliederliste_Anmeldedatum.html",
+                [
+                    ("Sample Member Alpha", "Active Member", "10 Dec. 15"),
+                    ("Sample Member Beta", "Active Member", "01 Jan. 26"),
+                ],
+            )
+
+            members_csv_path = processed_dir / "members.csv"
+            with patch.object(cli, "RAW_DATA", raw_data_dir), patch.object(
+                cli, "RAW_MEMBERS_DIR", raw_members_dir
+            ), patch.object(cli, "MEMBERS_CSV_PATH", members_csv_path):
+                members = cli.sync_members_from_latest_export()
+
+            self.assertEqual([member.name for member in members], ["Sample Member Alpha", "Sample Member Beta"])
+            self.assertEqual(str(members[0].join_date), "2015-12-10")
+            self.assertEqual(str(members[1].join_date), "2026-01-01")
+
+            with open(members_csv_path, newline="", encoding="utf-8") as file:
+                rows = list(csv.DictReader(file))
+
+            self.assertEqual(rows[1]["name"], "Sample Member Beta")
+            self.assertEqual(rows[1]["join_date"], "2026-01-01")
+
     @staticmethod
-    def _write_members_export(path: Path, members: list[tuple[str, str]]) -> None:
+    def _write_members_export(path: Path, members: list[tuple[str, str] | tuple[str, str, str]]) -> None:
         sections = []
-        for index, (name, status) in enumerate(members, start=1):
+        for index, member in enumerate(members, start=1):
+            name, status, *join_date = member
             status_label = "Inactive" if status == "Inactive Member" else "Active"
+            date_column = (
+                '<div id="email_l_column_s">Anmeldedatum</div>'
+                f'<td id="column_s_{index}"><span>{join_date[0]}</span></td>'
+                if join_date
+                else ""
+            )
             sections.append(
                 f'<a href="profile?mode=viewprofile&id={index}">{name}</a>'
                 f'<span id="email_status_{index}">{status_label}</span>'
+                f"{date_column}"
             )
         path.write_text("".join(sections), encoding="utf-8")

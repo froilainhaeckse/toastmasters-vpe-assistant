@@ -1,26 +1,69 @@
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
-from src.toastmasters_vpe.parser import parse_members_list, parse_roles
-
-
-ROOT = Path(__file__).resolve().parents[1]
-RAW_DATA = ROOT / "data" / "raw"
+from src.toastmasters_vpe.parser import is_join_date_export, parse_members_list, parse_roles
 
 
 class ParserTests(unittest.TestCase):
     def test_parse_roles_returns_entries_without_pandas_or_bs4(self):
-        html_path = RAW_DATA / "Toastmasters - easySPEAK Europe - Berliner Redekünstler __ Rollen nach Treffen_0.html"
-        rows = parse_roles(html_path.read_text(encoding="utf-8"))
+        rows = parse_roles(
+            """
+            <span class="smalltitle">[Treffen am 01 Sep. 26]</span>
+            <table class="forumline">
+              <tr><td>Name</td><td>01 Sep. 26</td></tr>
+              <tr><td>Redner</td><td><a href="profile?mode=viewprofile&id=1">Test Member</a></td></tr>
+            </table>
+            """
+        )
 
-        self.assertTrue(rows)
-        self.assertIn("Datum", rows[0])
-        self.assertIn("Rolle", rows[0])
-        self.assertIn("Mitglied", rows[0])
+        self.assertEqual(
+            rows,
+            [{"Datum": "2026-09-01", "Rolle": "Redner", "Mitglied": "Test Member"}],
+        )
 
     def test_parse_members_list_returns_members_without_bs4(self):
-        html_path = max((RAW_DATA / "Mitglieder").glob("*.html"))
-        members = parse_members_list(str(html_path))
+        members = self._parse_members(
+            '<a href="profile?mode=viewprofile&id=1">Test Member</a>'
+            '<span id="email_status_1">Active</span>'
+        )
 
-        self.assertTrue(members)
-        self.assertTrue(any(member.name == "Anna Lesinska-Adamson" for member in members))
+        self.assertEqual(len(members), 1)
+        self.assertEqual(members[0].name, "Test Member")
+        self.assertTrue(members[0].is_active)
+
+    def test_parse_members_list_extracts_join_date(self):
+        html = (
+            '<div id="email_l_column_s">Anmeldedatum</div>'
+            '<a href="profile?mode=viewprofile&id=1">Test Member</a>'
+            '<span id="email_status_1">Active</span>'
+            '<td id="column_s_1"><span>14 Nov. 17</span></td>'
+        )
+        members = self._parse_members(html)
+
+        self.assertEqual(str(members[0].join_date), "2017-11-14")
+        self.assertTrue(self._is_join_date_export(html))
+
+    def test_parse_members_list_ignores_other_date_columns(self):
+        members = self._parse_members(
+            '<div id="email_l_column_s">Zuletzt angemeldet am</div>'
+            '<a href="profile?mode=viewprofile&id=1">Test Member</a>'
+            '<span id="email_status_1">Active</span>'
+            '<td id="column_s_1"><span>14 Nov. 17</span></td>'
+        )
+
+        self.assertIsNone(members[0].join_date)
+
+    @staticmethod
+    def _is_join_date_export(html: str):
+        with TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "members.html"
+            path.write_text(html, encoding="utf-8")
+            return is_join_date_export(str(path))
+
+    @staticmethod
+    def _parse_members(html: str):
+        with TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "members.html"
+            path.write_text(html, encoding="utf-8")
+            return parse_members_list(str(path))

@@ -23,6 +23,14 @@ _STATUS_RE = re.compile(
     r'<span[^>]*id="email_status_[^"]*"[^>]*>(?P<status>.*?)</span>',
     re.IGNORECASE | re.DOTALL,
 )
+_JOIN_DATE_RE = re.compile(
+    r'<td[^>]*\bid="column_s_[^"]*"[^>]*>(?P<date>.*?)</td>',
+    re.IGNORECASE | re.DOTALL,
+)
+_JOIN_DATE_LABEL_RE = re.compile(
+    r'<div[^>]*\bid="(?:email|phone)_l_column_s"[^>]*>(?P<label>.*?)</div>',
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def _strip_html(value: str) -> str:
@@ -145,11 +153,26 @@ def clean_member_name(name: str) -> str:
     return name.strip()
 
 
+def is_join_date_export(file_path: str) -> bool:
+    with open(file_path, "r", encoding="utf-8") as file:
+        html_content = file.read()
+
+    labels = [
+        _strip_html(match.group("label")).casefold()
+        for match in _JOIN_DATE_LABEL_RE.finditer(html_content)
+    ]
+    return "anmeldedatum" in labels
+
+
 def parse_members_list(file_path: str) -> List[Member]:
     with open(file_path, "r", encoding="utf-8") as file:
         html_content = file.read()
 
     matches = list(_PROFILE_LINK_RE.finditer(html_content))
+    has_join_date_column = any(
+        _strip_html(match.group("label")).casefold() == "anmeldedatum"
+        for match in _JOIN_DATE_LABEL_RE.finditer(html_content)
+    )
     members: list[Member] = []
 
     for index, match in enumerate(matches):
@@ -163,6 +186,12 @@ def parse_members_list(file_path: str) -> List[Member]:
         status_match = _STATUS_RE.search(section)
         status_text = _strip_html(status_match.group("status")) if status_match else "Member"
         status = "Inactive Member" if "Inactive" in status_text else "Active Member"
-        members.append(Member(name=clean_name, status=status))
+        join_date_match = _JOIN_DATE_RE.search(section)
+        join_date = (
+            parse_date(_strip_html(join_date_match.group("date")))
+            if has_join_date_column and join_date_match
+            else None
+        )
+        members.append(Member(name=clean_name, status=status, join_date=join_date))
 
     return members

@@ -12,6 +12,7 @@ RAW_MEMBERS_DIR = RAW_DATA / "Mitglieder"
 PROCESSED_DATA = Path("data/processed")
 MEMBERS_CSV_PATH = PROCESSED_DATA / "members.csv"
 MEMBER_EXPORT_DATE_RE = re.compile(r"Mitgliederliste_(\d{8})\.html$")
+JOIN_DATE_EXPORT_GLOB = "*Mitgliederliste*Anmeldedatum*.html"
 
 os.makedirs(PROCESSED_DATA, exist_ok=True)
 
@@ -29,6 +30,8 @@ def print_help() -> None:
     print("  /inactivity            Rank members by inactivity")
     print("  /radar                 List members with suggested contact reasons")
     print("  /focus                 Show top outreach priorities")
+    print("  /newcomers             Show first-speech progress for new members")
+    print("  /development           Show development overview for active members")
     print("  /recommendations       Suggest members for key meeting roles")
     print("")
     print("Notes:")
@@ -37,7 +40,11 @@ def print_help() -> None:
 
 
 def _latest_members_export_path() -> Path | None:
-    exports = list(RAW_MEMBERS_DIR.glob("*.html"))
+    exports = [
+        path
+        for path in RAW_MEMBERS_DIR.glob("*.html")
+        if "anmeldedatum" not in path.name.casefold()
+    ]
     if not exports:
         return None
 
@@ -48,6 +55,15 @@ def _latest_members_export_path() -> Path | None:
         return datetime.strptime(match.group(1), "%d%m%Y"), path.name
 
     return max(exports, key=sort_key)
+
+
+def _join_date_export_paths() -> list[Path]:
+    exports = {
+        path.resolve()
+        for directory in (RAW_DATA, RAW_MEMBERS_DIR)
+        for path in directory.glob(JOIN_DATE_EXPORT_GLOB)
+    }
+    return sorted(exports)
 
 
 def _load_members_from_csv():
@@ -63,7 +79,16 @@ def _load_members_from_csv():
             name = (row.get("name") or "").strip()
             if not name:
                 continue
-            members.append(Member(name=name, status=(row.get("status") or "Active Member").strip()))
+            join_date = (row.get("join_date") or "").strip()
+            members.append(
+                Member(
+                    name=name,
+                    status=(row.get("status") or "Active Member").strip(),
+                    join_date=datetime.strptime(join_date, "%Y-%m-%d").date()
+                    if join_date
+                    else None,
+                )
+            )
     return members
 
 
@@ -84,9 +109,16 @@ def _load_members():
 def _write_members_csv(members) -> None:
     with open(MEMBERS_CSV_PATH, "w", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
-        writer.writerow(["id", "name", "status"])
+        writer.writerow(["id", "name", "status", "join_date"])
         for member in members:
-            writer.writerow([member.id, member.name, member.status])
+            writer.writerow(
+                [
+                    member.id,
+                    member.name,
+                    member.status,
+                    member.join_date.isoformat() if member.join_date else "",
+                ]
+            )
 
 
 def _compare_members(current_members, latest_members):
@@ -107,25 +139,64 @@ def _compare_members(current_members, latest_members):
     return added, removed, status_changes
 
 
+def _merge_join_dates(members, join_date_members):
+    members_by_name = {member.name: member for member in members}
+
+    for member in join_date_members:
+        existing = members_by_name.get(member.name)
+        if existing is None:
+            members_by_name[member.name] = member
+        elif member.join_date and (
+            existing.join_date is None or member.join_date < existing.join_date
+        ):
+            existing.join_date = member.join_date
+
+    return list(members_by_name.values())
+
+
 def sync_members_from_latest_export():
-    from src.toastmasters_vpe.parser import parse_members_list
+    from src.toastmasters_vpe.parser import is_join_date_export, parse_members_list
 
     latest_export = _latest_members_export_path()
-    if latest_export is None:
-        print("Keine Mitgliederliste in data/raw/Mitglieder gefunden.")
+    join_date_exports = _join_date_export_paths()
+    if latest_export is None and not join_date_exports:
+        print("Keine Mitgliederliste in data/raw/Mitglieder oder Anmeldedatum-Export gefunden.")
         return []
 
-    latest_members = parse_members_list(str(latest_export))
+    latest_members = parse_members_list(str(latest_export)) if latest_export else []
+    valid_join_date_exports = []
+    join_date_members = []
+    for export in join_date_exports:
+        if not is_join_date_export(str(export)):
+            print(
+                f"-> Ignoriere {export.name}: "
+                "die Datumsspalte ist nicht 'Anmeldedatum'."
+            )
+            continue
+        valid_join_date_exports.append(export)
+        join_date_members.extend(parse_members_list(str(export)))
+    latest_members = _merge_join_dates(latest_members, join_date_members)
     if not latest_members:
-        print(f"Keine Mitglieder in {latest_export} gefunden.")
+        source = latest_export or join_date_exports[0]
+        print(f"Keine Mitglieder in {source} gefunden.")
         return []
 
     current_members = _load_members_from_csv()
     added, removed, status_changes = _compare_members(current_members, latest_members)
 
-    print(f"-> Prüfe {latest_export.name} gegen {MEMBERS_CSV_PATH}")
+    sources = [latest_export.name] if latest_export else []
+    sources.extend(export.name for export in valid_join_date_exports)
+    print(f"-> Prüfe {', '.join(sources)} gegen {MEMBERS_CSV_PATH}")
 
-    if current_members and not added and not removed and not status_changes:
+    current_join_dates = {member.name: member.join_date for member in current_members}
+    latest_join_dates = {member.name: member.join_date for member in latest_members}
+    if (
+        current_members
+        and not added
+        and not removed
+        and not status_changes
+        and current_join_dates == latest_join_dates
+    ):
         print("-> members.csv ist bereits aktuell")
         return latest_members
 
@@ -216,6 +287,18 @@ def show_stats(name: str):
     print(f"  Days since:  {ms.days_since_last_role()}")
     print(f"  Last 90 days: {ms.roles_last_days(90)} roles")
     print(f"  Total roles: {len(ms.role_entries)}")
+    print("")
+    print("Development:")
+    print(f"  Entry date:  {_format_date(ms.member.join_date)}")
+    if ms.first_speech_date():
+        print(f"  First speech: {_format_date(ms.first_speech_date())}")
+    elif ms.first_upcoming_role_date("speaker"):
+        print(f"  First speech: planned for {_format_date(ms.first_upcoming_role_date('speaker'))}")
+    else:
+        print("  First speech: open")
+    print(f"  First evaluation: {_format_date(ms.first_role_date('evaluator'))}")
+    print(f"  TT Master: {_format_date(ms.first_role_date('table_topics_master'))}")
+    print(f"  Toastmaster: {_format_date(ms.first_role_date('toastmaster'))}")
 
 
 def show_inactivity():
@@ -306,6 +389,70 @@ def _parse_top_count(args: list[str], default: int = 5) -> int:
     sys.exit(1)
 
 
+def _format_date(value):
+    return value.strftime("%d.%m.%Y") if value else "offen"
+
+
+def show_development():
+    from src.toastmasters_vpe.development import build_member_development
+
+    _, _, _, all_member_stats = _load_data()
+    members = build_member_development(all_member_stats)
+
+    print("=== Entwicklungsübersicht aktiver Mitglieder ===")
+    if not members:
+        print("")
+        print("Keine aktiven Mitglieder gefunden.")
+        return
+
+    for member in members:
+        speech_status = (
+            _format_date(member.first_speech_date)
+            if member.first_speech_date
+            else f"geplant am {_format_date(member.planned_first_speech_date)}"
+            if member.planned_first_speech_date
+            else "offen"
+        )
+        print("")
+        print(member.member_name)
+        print(f"  Einstieg:          {_format_date(member.join_date)}")
+        print(f"  Erste Rede:        {speech_status}")
+        print(f"  Erste Evaluation:  {_format_date(member.first_evaluator_date)}")
+        print(f"  TT Master:         {_format_date(member.first_tt_master_date)}")
+        print(f"  Toastmaster:       {_format_date(member.first_toastmaster_date)}")
+        print(
+            f"  Letzte Rolle:      {_format_date(member.last_role_date)} "
+            f"({member.total_roles} Rollen insgesamt)"
+        )
+
+
+def show_newcomers():
+    from src.toastmasters_vpe.newcomers import build_new_member_progress
+
+    _, _, _, all_member_stats = _load_data()
+    progress = build_new_member_progress(all_member_stats)
+
+    print("=== Neue Mitglieder: erste Rede ===")
+    if not progress:
+        print("")
+        print("Keine Mitglieder mit Anmeldedatum in den letzten 365 Tagen gefunden.")
+        return
+
+    name_width = max(len(member.member_name) for member in progress)
+    for member in progress:
+        speech_status = (
+            f"erste Rede am {member.first_speech_date.strftime('%d.%m.%Y')}"
+            if member.has_done_first_speech
+            else f"Rede geplant am {member.planned_first_speech_date.strftime('%d.%m.%Y')}"
+            if member.planned_first_speech_date
+            else "erste Rede noch offen"
+        )
+        print(
+            f"  {member.member_name.ljust(name_width)}  – "
+            f"Eintritt {member.join_date.strftime('%d.%m.%Y')}; {speech_status}"
+        )
+
+
 def show_recommendations():
     from src.toastmasters_vpe.recommendations import (
         ROLE_PROFILES,
@@ -385,6 +532,14 @@ def dispatch(argv: list[str]) -> int:
 
     if command == "focus":
         show_radar(top=_parse_top_count(argv[1:]))
+        return 0
+
+    if command in {"newcomers", "newcomer", "neue-mitglieder"}:
+        show_newcomers()
+        return 0
+
+    if command in {"development", "entwicklung"}:
+        show_development()
         return 0
 
     if command in {"recommendations", "recommend", "recs"}:

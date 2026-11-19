@@ -11,12 +11,23 @@ class MemberStats:
             for entry in role_entries
             if date.fromisoformat(entry.date) <= self.as_of_date
         ]
+        self.upcoming_role_entries = [
+            entry
+            for entry in role_entries
+            if date.fromisoformat(entry.date) > self.as_of_date
+        ]
 
     def count(self, role_key: str) -> int:
         return sum(1 for e in self.role_entries if e.role_key == role_key)
 
     def has_role(self, role_key: str) -> bool:
         return any(entry.role_key == role_key for entry in self.role_entries)
+
+    def has_upcoming_role(self) -> bool:
+        return bool(self.upcoming_role_entries)
+
+    def has_current_engagement(self, days: int) -> bool:
+        return self.has_upcoming_role() or self.roles_last_days(days) > 0
 
     def role_dates(self, role_key: str) -> list[date]:
         return sorted(
@@ -39,6 +50,14 @@ class MemberStats:
 
     def first_speech_date(self) -> date | None:
         return self.first_role_date("speaker")
+
+    def first_upcoming_role_date(self, role_key: str) -> date | None:
+        dates = sorted(
+            date.fromisoformat(entry.date)
+            for entry in self.upcoming_role_entries
+            if entry.role_key == role_key
+        )
+        return dates[0] if dates else None
 
     def last_seen(self) -> date | None:
         if not self.role_entries:

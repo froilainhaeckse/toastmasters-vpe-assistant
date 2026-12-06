@@ -52,6 +52,13 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         show_stats.assert_called_once_with(None)
 
+    def test_stats_command_accepts_role_argument(self):
+        with patch.object(cli, "show_stats", return_value=0) as show_stats:
+            exit_code = cli.dispatch(["/stats", "--role", "toastmaster"])
+
+        self.assertEqual(exit_code, 0)
+        show_stats.assert_called_once_with(role="toastmaster")
+
     def test_unknown_command_prints_help_and_fails(self):
         buffer = StringIO()
 
@@ -196,6 +203,60 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("Upcoming", output)
         self.assertIn("Ada Active", output)
 
+    def test_stats_role_overview_shows_history_upcoming_and_active_members(self):
+        members = [
+            Member(name="Zulu No History"),
+            Member(name="Alpha Experienced"),
+            Member(name="Beta Upcoming Only"),
+            Member(name="Former Member", status="Inactive Member"),
+        ]
+        entries = [
+            RoleEntry("2026-01-01", "Toastmaster", "toastmaster", "Alpha Experienced"),
+            RoleEntry("2026-06-01", "Toastmaster", "toastmaster", "Alpha Experienced"),
+            RoleEntry("2026-09-20", "Toastmaster", "toastmaster", "Alpha Experienced"),
+            RoleEntry("2026-09-15", "Toastmaster", "toastmaster", "Beta Upcoming Only"),
+            RoleEntry("2026-10-01", "Toastmaster", "toastmaster", "Beta Upcoming Only"),
+            RoleEntry("2026-02-01", "Speaker", "speaker", "Zulu No History"),
+            RoleEntry("2026-01-01", "Toastmaster", "toastmaster", "Former Member"),
+        ]
+        stats = build_member_stats(
+            members,
+            entries,
+            as_of_date=date(2026, 9, 2),
+        )
+        buffer = StringIO()
+
+        with patch.object(
+            cli,
+            "_load_data",
+            return_value=(entries, {}, members, stats),
+        ), redirect_stdout(buffer):
+            exit_code = cli.show_stats(role="toastmaster")
+
+        output = buffer.getvalue()
+        self.assertEqual(exit_code, 0)
+        self.assertIn("=== Role statistics: toastmaster ===", output)
+        self.assertIn("Members included: 3", output)
+        self.assertLess(output.index("Alpha Experienced"), output.index("Beta Upcoming Only"))
+        self.assertLess(output.index("Beta Upcoming Only"), output.index("Zulu No History"))
+        self.assertRegex(output, r"Alpha Experienced\s+2\s+01\.06\.2026")
+        self.assertRegex(output, r"Alpha Experienced\s+2\s+01\.06\.2026\s+93")
+        self.assertIn("20.09.2026", output)
+        self.assertRegex(output, r"Beta Upcoming Only\s+0\s+—\s+—\s+15\.09\.2026")
+        self.assertNotIn("Former Member", output)
+
+    def test_stats_role_overview_rejects_invalid_role_and_lists_canonical_keys(self):
+        buffer = StringIO()
+        with patch.object(cli, "_load_data") as load_data, redirect_stdout(buffer):
+            exit_code = cli.show_stats(role="not_a_role")
+
+        self.assertEqual(exit_code, 1)
+        load_data.assert_not_called()
+        output = buffer.getvalue()
+        self.assertIn("Invalid role 'not_a_role'.", output)
+        self.assertIn("table_topics_master", output)
+        self.assertIn("toastmaster", output)
+
     def test_stats_partial_first_name_matching_shows_single_member_details(self):
         member = Member(name="Anna Müller")
         stats = build_member_stats([member], [], as_of_date=date(2026, 9, 2))
@@ -285,7 +346,58 @@ class DispatchTests(unittest.TestCase):
             exit_code = cli.dispatch(["/recommendations"])
 
         self.assertEqual(exit_code, 0)
-        show_recommendations.assert_called_once_with()
+        show_recommendations.assert_called_once_with([])
+
+    def test_recommendations_command_forwards_filters(self):
+        with patch.object(cli, "show_recommendations") as show_recommendations:
+            exit_code = cli.dispatch(
+                [
+                    "/recommendations",
+                    "--date",
+                    "2026-12-20",
+                    "--role",
+                    "evaluator",
+                    "--include-supporting",
+                    "--all",
+                ]
+            )
+
+        self.assertEqual(exit_code, 0)
+        show_recommendations.assert_called_once_with(
+            ["--date", "2026-12-20", "--role", "evaluator", "--include-supporting", "--all"]
+        )
+
+    def test_recommendations_default_limits_each_candidate_group(self):
+        meeting = {
+            "2026-12-20": type(
+                "Meeting",
+                (),
+                {"date": "2026-12-20", "role_entries": []},
+            )()
+        }
+        members = [Member(name=f"Candidate {index}") for index in range(7)]
+        entries = [
+            RoleEntry(
+                date=f"2026-{index + 1:02d}-01",
+                role="Evaluator",
+                role_key="evaluator",
+                member_name=f"Candidate {index}",
+            )
+            for index in range(7)
+        ]
+        stats = build_member_stats(members, entries, as_of_date=date(2026, 12, 6))
+        buffer = StringIO()
+
+        with patch.object(
+            cli,
+            "_load_data",
+            return_value=(entries, meeting, members, stats),
+        ), redirect_stdout(buffer):
+            cli.show_recommendations(["--role", "evaluator"])
+
+        output = buffer.getvalue()
+        self.assertIn("... 2 additional candidates (use --all to show)", output)
+        self.assertEqual(output.count("Candidate "), 5)
 
     def test_coverage_command_dispatches_date_arguments(self):
         with patch.object(cli, "show_coverage", return_value=0) as show_coverage:
@@ -474,13 +586,13 @@ class DispatchTests(unittest.TestCase):
             processed_dir.mkdir(parents=True)
 
             self._write_members_export(
-                raw_members_dir / "Toastmasters - easySPEAK Europe - Berliner Redekünstler __ Mitgliederliste_01072026.html",
+                raw_members_dir / "club __ Mitgliederliste_01072026.html",
                 [
                     ("Sample Member Alpha", "Inactive Member"),
                 ],
             )
             self._write_members_export(
-                raw_members_dir / "Toastmasters - easySPEAK Europe - Berliner Redekünstler __ Mitgliederliste_09072026.html",
+                raw_members_dir / "club __ Mitgliederliste_09072026.html",
                 [
                     ("Sample Member Alpha", "Active Member"),
                     ("Sample Member Beta", "Active Member"),
@@ -585,7 +697,7 @@ class DispatchTests(unittest.TestCase):
             with open(processed_dir / "members.csv", newline="", encoding="utf-8") as file:
                 self.assertIn("easy_speak_id", csv.DictReader(file).fieldnames)
 
-    def test_sync_members_merges_join_date_exports_and_adds_new_members(self):
+    def test_sync_members_join_date_enrichment_never_adds_members(self):
         with TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             raw_data_dir = root / "data" / "raw"
@@ -595,11 +707,11 @@ class DispatchTests(unittest.TestCase):
             processed_dir.mkdir(parents=True)
 
             self._write_members_export(
-                raw_members_dir / "Toastmasters - easySPEAK Europe - Berliner Redekünstler __ Mitgliederliste_09072026.html",
+                raw_members_dir / "club __ Mitgliederliste_09072026.html",
                 [("Sample Member Alpha", "Active Member")],
             )
             self._write_members_export(
-                raw_data_dir / "Toastmasters - easySPEAK Europe - Berliner Redekünstler __ Mitgliederliste_Anmeldedatum.html",
+                raw_data_dir / "club __ Mitgliederliste_Anmeldedatum.html",
                 [
                     ("Sample Member Alpha", "Active Member", "10 Dec. 15"),
                     ("Sample Member Beta", "Active Member", "01 Jan. 26"),
@@ -612,15 +724,125 @@ class DispatchTests(unittest.TestCase):
             ), patch.object(cli, "MEMBERS_CSV_PATH", members_csv_path):
                 members = cli.sync_members_from_latest_export()
 
-            self.assertEqual([member.name for member in members], ["Sample Member Alpha", "Sample Member Beta"])
+            self.assertEqual([member.name for member in members], ["Sample Member Alpha"])
             self.assertEqual(str(members[0].join_date), "2015-12-10")
-            self.assertEqual(str(members[1].join_date), "2026-01-01")
 
             with open(members_csv_path, newline="", encoding="utf-8") as file:
                 rows = list(csv.DictReader(file))
 
-            self.assertEqual(rows[1]["name"], "Sample Member Beta")
-            self.assertEqual(rows[1]["join_date"], "2026-01-01")
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["name"], "Sample Member Alpha")
+            self.assertEqual(rows[0]["join_date"], "2015-12-10")
+
+    def test_role_history_export_is_not_selected_as_membership_export(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            raw_members_dir = root / "data" / "raw" / "Mitglieder"
+            raw_members_dir.mkdir(parents=True)
+
+            self._write_members_export(
+                raw_members_dir / "Mitgliederliste 06122026.html",
+                [("Current Member", "Active Member")],
+            )
+            (raw_members_dir / "Rollen nach Treffen_4_06122026.html").write_text(
+                '<a href="profile?mode=viewprofile&id=99">Guest Placeholder</a>',
+                encoding="utf-8",
+            )
+
+            with patch.object(cli, "RAW_MEMBERS_DIR", raw_members_dir):
+                self.assertEqual(
+                    cli._latest_members_export_path().name,
+                    "Mitgliederliste 06122026.html",
+                )
+
+    def test_missing_membership_export_fails_clearly(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            raw_members_dir = root / "data" / "raw" / "Mitglieder"
+            processed_dir = root / "data" / "processed"
+            raw_members_dir.mkdir(parents=True)
+            processed_dir.mkdir(parents=True)
+            members_csv = processed_dir / "members.csv"
+            members_csv.write_text(
+                "id,name,status,join_date,easy_speak_id\n"
+                "1,Stale Member,Active Member,,1\n",
+                encoding="utf-8",
+            )
+
+            with patch.object(cli, "RAW_MEMBERS_DIR", raw_members_dir), patch.object(
+                cli, "MEMBERS_CSV_PATH", members_csv
+            ):
+                with self.assertRaisesRegex(ValueError, "Keine gültige aktuelle"):
+                    cli._load_members()
+
+    def test_invalid_membership_export_fails_instead_of_using_role_history(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            raw_members_dir = root / "data" / "raw" / "Mitglieder"
+            raw_members_dir.mkdir(parents=True)
+            (raw_members_dir / "Mitgliederliste 06122026.html").write_text(
+                '<a href="profile?mode=viewprofile&id=99">Role Participant</a>',
+                encoding="utf-8",
+            )
+            (raw_members_dir / "Rollen nach Treffen_06122026.html").write_text(
+                '<a href="profile?mode=viewprofile&id=100">Guest</a>',
+                encoding="utf-8",
+            )
+
+            with patch.object(cli, "RAW_MEMBERS_DIR", raw_members_dir):
+                with self.assertRaisesRegex(ValueError, "Keine gültige aktuelle"):
+                    cli._load_members()
+
+    def test_contaminated_members_csv_is_rebuilt_and_repeat_is_stable(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            raw_members_dir = root / "data" / "raw" / "Mitglieder"
+            processed_dir = root / "data" / "processed"
+            raw_members_dir.mkdir(parents=True)
+            processed_dir.mkdir(parents=True)
+            self._write_members_export(
+                raw_members_dir / "Mitgliederliste 06122026.html",
+                [("Current Member", "Active Member")],
+            )
+            members_csv = processed_dir / "members.csv"
+            members_csv.write_text(
+                "id,name,status,join_date,easy_speak_id\n"
+                "1,Current Member,Active Member,,1\n"
+                "2,Guest Placeholder,Active Member,,2\n",
+                encoding="utf-8",
+            )
+
+            with patch.object(cli, "RAW_DATA", raw_members_dir.parent), patch.object(
+                cli, "RAW_MEMBERS_DIR", raw_members_dir
+            ), patch.object(cli, "MEMBERS_CSV_PATH", members_csv):
+                first = cli.sync_members_from_latest_export()
+                first_csv = members_csv.read_text(encoding="utf-8")
+                second = cli.sync_members_from_latest_export()
+                second_csv = members_csv.read_text(encoding="utf-8")
+
+            self.assertEqual([member.name for member in first], ["Current Member"])
+            self.assertEqual([member.name for member in second], ["Current Member"])
+            self.assertEqual(first_csv, second_csv)
+            self.assertNotIn("Guest Placeholder", second_csv)
+
+    def test_explicit_inactive_status_is_preserved(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            raw_members_dir = root / "data" / "raw" / "Mitglieder"
+            processed_dir = root / "data" / "processed"
+            raw_members_dir.mkdir(parents=True)
+            processed_dir.mkdir(parents=True)
+            self._write_members_export(
+                raw_members_dir / "Mitgliederliste 06122026.html",
+                [("Inactive Member", "Inactive Member")],
+            )
+
+            with patch.object(cli, "RAW_DATA", raw_members_dir.parent), patch.object(
+                cli, "RAW_MEMBERS_DIR", raw_members_dir
+            ), patch.object(cli, "MEMBERS_CSV_PATH", processed_dir / "members.csv"):
+                members = cli.sync_members_from_latest_export()
+
+            self.assertEqual(members[0].status, "Inactive Member")
 
     @staticmethod
     def _write_members_export(path: Path, members: list[tuple[str, str] | tuple[str, str, str]]) -> None:

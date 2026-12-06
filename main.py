@@ -10,7 +10,8 @@ RAW_DATA = Path("data/raw")
 RAW_MEMBERS_DIR = RAW_DATA / "Mitglieder"
 PROCESSED_DATA = Path("data/processed")
 MEMBERS_CSV_PATH = PROCESSED_DATA / "members.csv"
-MEMBER_EXPORT_DATE_RE = re.compile(r"Mitgliederliste_(\d{8})\.html$")
+MEMBER_EXPORT_DATE_RE = re.compile(r"Mitgliederliste(?:_| )(\d{8})\.html$")
+EXPORT_DATE_RE = re.compile(r"(\d{8})\.html$")
 JOIN_DATE_EXPORT_GLOB = "*Mitgliederliste*Anmeldedatum*.html"
 
 os.makedirs(PROCESSED_DATA, exist_ok=True)
@@ -43,18 +44,24 @@ def _latest_members_export_path() -> Path | None:
     exports = [
         path
         for path in RAW_MEMBERS_DIR.glob("*.html")
-        if "anmeldedatum" not in path.name.casefold()
+        if "mitgliederliste" in path.name.casefold()
+        and "anmeldedatum" not in path.name.casefold()
     ]
-    if not exports:
-        return None
 
     def sort_key(path: Path) -> tuple[datetime, str]:
         match = MEMBER_EXPORT_DATE_RE.search(path.name)
         if match is None:
             return datetime.min, path.name
-        return datetime.strptime(match.group(1), "%d%m%Y"), path.name
+        try:
+            return datetime.strptime(match.group(1), "%d%m%Y"), path.name
+        except ValueError:
+            return datetime.min, path.name
 
-    return max(exports, key=sort_key)
+    valid_exports = [
+        path for path in exports
+        if _is_valid_membership_export(path)
+    ]
+    return max(valid_exports, key=sort_key) if valid_exports else None
 
 
 def _join_date_export_paths() -> list[Path]:
@@ -64,6 +71,48 @@ def _join_date_export_paths() -> list[Path]:
         for path in directory.glob(JOIN_DATE_EXPORT_GLOB)
     }
     return sorted(exports)
+
+
+def _is_valid_membership_export(path: Path) -> bool:
+    from src.toastmasters_vpe.parser import is_membership_export
+
+    try:
+        return is_membership_export(str(path))
+    except OSError:
+        return False
+
+
+def _latest_join_date_export_path(
+    current_membership_path: Path | None,
+) -> Path | None:
+    from src.toastmasters_vpe.parser import is_join_date_export
+
+    current_date = None
+    if current_membership_path is not None:
+        match = MEMBER_EXPORT_DATE_RE.search(current_membership_path.name)
+        if match:
+            try:
+                current_date = datetime.strptime(match.group(1), "%d%m%Y")
+            except ValueError:
+                pass
+
+    candidates: list[tuple[datetime, str, Path]] = []
+    for path in _join_date_export_paths():
+        try:
+            if not is_join_date_export(str(path)):
+                continue
+        except OSError:
+            continue
+        match = EXPORT_DATE_RE.search(path.name)
+        export_date = (
+            datetime.strptime(match.group(1), "%d%m%Y")
+            if match
+            else datetime.min
+        )
+        if current_date is None or export_date <= current_date:
+            candidates.append((export_date, str(path), path))
+
+    return max(candidates)[2] if candidates else None
 
 
 def _load_members_from_csv():
@@ -104,25 +153,54 @@ def _members_csv_has_identity_schema() -> bool:
 
 def _load_members_from_exports():
     from src.toastmasters_vpe.identity import consolidate_members
-    from src.toastmasters_vpe.parser import is_join_date_export, parse_members_list
+    from src.toastmasters_vpe.parser import parse_members_list
 
     latest_export = _latest_members_export_path()
-    join_date_members = []
-    for export in _join_date_export_paths():
-        if is_join_date_export(str(export)):
-            join_date_members.extend(parse_members_list(str(export)))
+    if latest_export is None:
+        return []
 
-    latest_members = parse_members_list(str(latest_export)) if latest_export else []
-    members, _ = consolidate_members([*latest_members, *join_date_members])
-    return members
+    current_members, _ = consolidate_members(
+        parse_members_list(str(latest_export))
+    )
+    join_date_export = _latest_join_date_export_path(latest_export)
+    if join_date_export is None:
+        return current_members
+
+    join_date_members = parse_members_list(str(join_date_export))
+    by_id = {
+        member.easy_speak_id: member
+        for member in join_date_members
+        if member.easy_speak_id
+    }
+    by_name = {
+        member.identity_key: member
+        for member in join_date_members
+    }
+    enriched = []
+    for member in current_members:
+        join_member = (
+            by_id.get(member.easy_speak_id)
+            if member.easy_speak_id
+            else None
+        ) or by_name.get(member.identity_key)
+        enriched.append(
+            type(member)(
+                name=member.name,
+                status=member.status,
+                join_date=join_member.join_date if join_member else None,
+                easy_speak_id=member.easy_speak_id,
+            )
+        )
+    return enriched
 
 
 def _load_members():
-    members = _load_members_from_csv()
-    if members and _members_csv_has_identity_schema():
+    members = _load_members_from_exports()
+    if members:
         return members
-
-    return _load_members_from_exports()
+    raise ValueError(
+        "Keine gültige aktuelle Mitgliederliste in data/raw/Mitglieder gefunden."
+    )
 
 
 def _write_members_csv(members) -> None:
@@ -170,45 +248,36 @@ def _compare_members(current_members, latest_members):
     return added, removed, status_changes
 
 
-def _merge_join_dates(members, join_date_members):
-    return [*members, *join_date_members]
-
-
 def sync_members_from_latest_export():
     from src.toastmasters_vpe.identity import consolidate_members
-    from src.toastmasters_vpe.parser import is_join_date_export, parse_members_list
+    from src.toastmasters_vpe.parser import parse_members_list
 
     latest_export = _latest_members_export_path()
-    join_date_exports = _join_date_export_paths()
-    if latest_export is None and not join_date_exports:
-        print("Keine Mitgliederliste in data/raw/Mitglieder oder Anmeldedatum-Export gefunden.")
-        return []
+    if latest_export is None:
+        raise ValueError(
+            "Keine gültige aktuelle Mitgliederliste in data/raw/Mitglieder gefunden."
+        )
 
-    latest_members = parse_members_list(str(latest_export)) if latest_export else []
-    valid_join_date_exports = []
-    join_date_members = []
-    for export in join_date_exports:
-        if not is_join_date_export(str(export)):
-            print(
-                f"-> Ignoriere {export.name}: "
-                "die Datumsspalte ist nicht 'Anmeldedatum'."
-            )
-            continue
-        valid_join_date_exports.append(export)
-        join_date_members.extend(parse_members_list(str(export)))
     latest_members, identity_diagnostics = consolidate_members(
-        _merge_join_dates(latest_members, join_date_members)
+        parse_members_list(str(latest_export))
     )
     if not latest_members:
-        source = latest_export or join_date_exports[0]
-        print(f"Keine Mitglieder in {source} gefunden.")
-        return []
+        raise ValueError(f"Keine Mitglieder in {latest_export} gefunden.")
+
+    join_date_export = _latest_join_date_export_path(latest_export)
+    if join_date_export is None:
+        print(
+            "-> Hinweis: Kein passender Anmeldedatum-Export gefunden; "
+            "Eintrittsdaten bleiben leer."
+        )
+    latest_members = _load_members_from_exports()
 
     current_members = _load_members_from_csv()
     added, removed, status_changes = _compare_members(current_members, latest_members)
 
-    sources = [latest_export.name] if latest_export else []
-    sources.extend(export.name for export in valid_join_date_exports)
+    sources = [latest_export.name]
+    if join_date_export:
+        sources.append(join_date_export.name)
     print(f"-> Prüfe {', '.join(sources)} gegen {MEMBERS_CSV_PATH}")
     print(
         "-> Identitäten: "
@@ -226,12 +295,19 @@ def sync_members_from_latest_export():
 
     current_join_dates = {member.name: member.join_date for member in current_members}
     latest_join_dates = {member.name: member.join_date for member in latest_members}
+    current_identity_ids = {
+        (member.identity_key, member.easy_speak_id) for member in current_members
+    }
+    latest_identity_ids = {
+        (member.identity_key, member.easy_speak_id) for member in latest_members
+    }
     if (
         current_members
         and not added
         and not removed
         and not status_changes
         and current_join_dates == latest_join_dates
+        and current_identity_ids == latest_identity_ids
         and _members_csv_has_identity_schema()
     ):
         print("-> members.csv ist bereits aktuell")

@@ -207,6 +207,19 @@ def is_join_date_export(file_path: str) -> bool:
     return "anmeldedatum" in labels
 
 
+def is_membership_export(file_path: str) -> bool:
+    """Return whether an HTML file has the expected member-list structure."""
+    path = Path(file_path)
+    if "rollen nach treffen" in path.name.casefold():
+        return False
+
+    html_content = path.read_text(encoding="utf-8")
+    return bool(
+        _PROFILE_LINK_RE.search(html_content)
+        and _STATUS_RE.search(html_content)
+    )
+
+
 def parse_members_list(file_path: str) -> List[Member]:
     with open(file_path, "r", encoding="utf-8") as file:
         html_content = file.read()

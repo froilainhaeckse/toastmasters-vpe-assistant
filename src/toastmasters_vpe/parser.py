@@ -3,8 +3,10 @@ import re
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime
 from html import unescape
+from pathlib import Path
 from typing import Any, List
 
+from .identity import extract_easy_speak_id, normalize_member_name
 from .models import Member
 
 
@@ -16,7 +18,7 @@ _TABLE_RE = re.compile(
 _ROW_RE = re.compile(r"<tr[^>]*>(?P<body>.*?)</tr>", re.IGNORECASE | re.DOTALL)
 _CELL_RE = re.compile(r"<t[dh][^>]*>(?P<body>.*?)</t[dh]>", re.IGNORECASE | re.DOTALL)
 _PROFILE_LINK_RE = re.compile(
-    r'<a[^>]*href="[^"]*mode=viewprofile[^"]*"[^>]*>(?P<name>.*?)</a>',
+    r'<a[^>]*href="(?P<href>[^"]*mode=viewprofile[^"]*)"[^>]*>(?P<name>.*?)</a>',
     re.IGNORECASE | re.DOTALL,
 )
 _STATUS_RE = re.compile(
@@ -31,6 +33,18 @@ _JOIN_DATE_LABEL_RE = re.compile(
     r'<div[^>]*\bid="(?:email|phone)_l_column_s"[^>]*>(?P<label>.*?)</div>',
     re.IGNORECASE | re.DOTALL,
 )
+ROLE_EXPORT_GLOB = "*Rollen nach Treffen*.html"
+
+
+def discover_role_history_exports(raw_data: str | Path = "data/raw") -> list[Path]:
+    """Find all role-history exports below the raw-data directory."""
+    root = Path(raw_data)
+    paths = {
+        path.resolve()
+        for path in root.rglob(ROLE_EXPORT_GLOB)
+        if path.is_file()
+    }
+    return sorted(paths, key=lambda path: str(path))
 
 
 def _strip_html(value: str) -> str:
@@ -64,7 +78,11 @@ def parse_meeting_dates(html_content: str) -> list[date]:
     return sorted(meeting_dates)
 
 
-def parse_roles(html_content: str) -> list[dict[str, str]]:
+def parse_roles(
+    html_content: str,
+    *,
+    include_member_ids: bool = False,
+) -> list[dict[str, str]]:
     title_match = re.search(
         r'<span class="smalltitle">\[(?P<title>.*?)\]</span>',
         html_content,
@@ -105,15 +123,18 @@ def parse_roles(html_content: str) -> list[dict[str, str]]:
 
                 for link in _PROFILE_LINK_RE.finditer(col):
                     raw_name = _strip_html(link.group("name"))
-                    clean_name = re.sub(r"^\d+\s*", "", raw_name).rstrip("√").strip()
+                    clean_name = normalize_member_name(raw_name)
                     if clean_name:
-                        all_data.append(
-                            {
-                                "Datum": iso_date,
-                                "Rolle": role,
-                                "Mitglied": clean_name,
-                            }
-                        )
+                        row = {
+                            "Datum": iso_date,
+                            "Rolle": role,
+                            "Mitglied": clean_name,
+                        }
+                        if include_member_ids:
+                            easy_speak_id = extract_easy_speak_id(link.group("href"))
+                            if easy_speak_id:
+                                row["MitgliedID"] = easy_speak_id
+                        all_data.append(row)
 
     return all_data
 
@@ -172,9 +193,7 @@ def export_to_csv(data: list[Any], output_path: str) -> None:
 
 
 def clean_member_name(name: str) -> str:
-    name = name.replace('"', "").strip()
-    name = re.split(r",", name)[0]
-    return name.strip()
+    return normalize_member_name(name)
 
 
 def is_join_date_export(file_path: str) -> bool:
@@ -216,6 +235,13 @@ def parse_members_list(file_path: str) -> List[Member]:
             if has_join_date_column and join_date_match
             else None
         )
-        members.append(Member(name=clean_name, status=status, join_date=join_date))
+        members.append(
+            Member(
+                name=clean_name,
+                status=status,
+                join_date=join_date,
+                easy_speak_id=extract_easy_speak_id(match.group("href")),
+            )
+        )
 
     return members

@@ -9,6 +9,7 @@ from src.toastmasters_vpe.meeting_coverage import (
     calculate_expected_meetings,
     limit_to_historical_range,
     load_club_config,
+    load_role_history_exports,
     source_coverage_dates,
 )
 from src.toastmasters_vpe.models import RoleEntry
@@ -206,3 +207,30 @@ meeting_exceptions: {}
 
         with self.assertRaisesRegex(ClubConfigError, "occurrences"):
             load_club_config(invalid_path)
+
+    def test_role_history_import_discovers_nested_exports_and_deduplicates_overlap(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            nested = root / "Mitglieder" / "archive"
+            nested.mkdir(parents=True)
+            html = """
+            <table class="forumline">
+              <tr><td>Name</td><td>01 Sep. 26</td></tr>
+              <tr><td>Redner/-in</td>
+                <td><a href="profile?mode=viewprofile&amp;u=42">Synthetic Member</a></td>
+              </tr>
+            </table>
+            """
+            (root / "Rollen nach Treffen direct.html").write_text(
+                html, encoding="utf-8"
+            )
+            (nested / "Rollen nach Treffen nested.html").write_text(
+                html, encoding="utf-8"
+            )
+            (root / "unrelated.html").write_text(html, encoding="utf-8")
+
+            imported = load_role_history_exports(root)
+
+            self.assertEqual(imported.meeting_dates, {date(2026, 9, 1)})
+            self.assertEqual(len(imported.role_entries), 1)
+            self.assertEqual(imported.role_entries[0].role_key, "speaker")

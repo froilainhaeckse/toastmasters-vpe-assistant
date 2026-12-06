@@ -9,11 +9,15 @@ from typing import Iterable
 import yaml
 
 from .models import RoleEntry
-from .parser import parse_date, parse_meeting_dates, parse_roles
+from .parser import (
+    discover_role_history_exports,
+    parse_date,
+    parse_meeting_dates,
+    parse_roles,
+)
 from .roles import ROLE_MAP
 
 
-ROLE_EXPORT_GLOB = "*Rollen nach Treffen*.html"
 WEEKDAY_NAMES = {
     "monday": 0,
     "tuesday": 1,
@@ -292,29 +296,28 @@ def calculate_expected_meetings(
 
 
 def load_role_history_exports(raw_data: str | Path = "data/raw") -> RoleHistoryImport:
-    raw_path = Path(raw_data)
     meeting_dates: set[date] = set()
     role_entries: list[RoleEntry] = []
-    seen: set[tuple[str, str, str]] = set()
+    seen: set[str] = set()
 
-    for path in sorted(raw_path.glob(ROLE_EXPORT_GLOB)):
+    for path in discover_role_history_exports(raw_data):
         html_content = path.read_text(encoding="utf-8")
         meeting_dates.update(parse_meeting_dates(html_content))
-        for row in parse_roles(html_content):
+        for row in parse_roles(html_content, include_member_ids=True):
             role_key = ROLE_MAP.get(row["Rolle"])
             if role_key is None:
                 continue
-            fingerprint = (row["Datum"], row["Rolle"], row["Mitglied"])
+            entry = RoleEntry(
+                date=row["Datum"],
+                role=row["Rolle"],
+                role_key=role_key,
+                member_name=row["Mitglied"],
+                easy_speak_id=row.get("MitgliedID"),
+            )
+            fingerprint = entry.id
             if fingerprint in seen:
                 continue
-            role_entries.append(
-                RoleEntry(
-                    date=row["Datum"],
-                    role=row["Rolle"],
-                    role_key=role_key,
-                    member_name=row["Mitglied"],
-                )
-            )
+            role_entries.append(entry)
             seen.add(fingerprint)
 
     return RoleHistoryImport(
@@ -325,9 +328,9 @@ def load_role_history_exports(raw_data: str | Path = "data/raw") -> RoleHistoryI
 
 def _role_counts(role_entries: Iterable[RoleEntry]) -> dict[date, int]:
     counts: dict[date, int] = {}
-    seen: set[tuple[str, str, str]] = set()
+    seen: set[str] = set()
     for entry in role_entries:
-        fingerprint = (entry.date, entry.role, entry.member_name)
+        fingerprint = entry.id
         if fingerprint in seen:
             continue
         seen.add(fingerprint)

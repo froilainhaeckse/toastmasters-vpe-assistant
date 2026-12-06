@@ -1,5 +1,4 @@
 import csv
-import glob
 import os
 import re
 import sys
@@ -26,7 +25,7 @@ def print_help() -> None:
     print("Commands:")
     print("  /help, help            Show all available commands")
     print("  run                    Parse raw data and write processed CSV files")
-    print("  /stats <member name>   Show role stats for a member")
+    print("  /stats [member name]   Show member statistics")
     print("  /inactivity            Rank members by inactivity")
     print("  /radar                 List members with suggested contact reasons")
     print("  /focus                 Show top outreach priorities")
@@ -69,6 +68,7 @@ def _join_date_export_paths() -> list[Path]:
 
 def _load_members_from_csv():
     from src.toastmasters_vpe.models import Member
+    from src.toastmasters_vpe.identity import consolidate_members
 
     if not MEMBERS_CSV_PATH.exists():
         return []
@@ -88,29 +88,47 @@ def _load_members_from_csv():
                     join_date=datetime.strptime(join_date, "%Y-%m-%d").date()
                     if join_date
                     else None,
+                    easy_speak_id=(row.get("easy_speak_id") or "").strip() or None,
                 )
             )
+    consolidated, _ = consolidate_members(members)
+    return consolidated
+
+
+def _members_csv_has_identity_schema() -> bool:
+    if not MEMBERS_CSV_PATH.exists():
+        return False
+    with open(MEMBERS_CSV_PATH, newline="", encoding="utf-8") as file:
+        return "easy_speak_id" in (csv.DictReader(file).fieldnames or [])
+
+
+def _load_members_from_exports():
+    from src.toastmasters_vpe.identity import consolidate_members
+    from src.toastmasters_vpe.parser import is_join_date_export, parse_members_list
+
+    latest_export = _latest_members_export_path()
+    join_date_members = []
+    for export in _join_date_export_paths():
+        if is_join_date_export(str(export)):
+            join_date_members.extend(parse_members_list(str(export)))
+
+    latest_members = parse_members_list(str(latest_export)) if latest_export else []
+    members, _ = consolidate_members([*latest_members, *join_date_members])
     return members
 
 
 def _load_members():
-    from src.toastmasters_vpe.parser import parse_members_list
-
     members = _load_members_from_csv()
-    if members:
+    if members and _members_csv_has_identity_schema():
         return members
 
-    latest_export = _latest_members_export_path()
-    if latest_export is None:
-        return []
-
-    return parse_members_list(str(latest_export))
+    return _load_members_from_exports()
 
 
 def _write_members_csv(members) -> None:
     with open(MEMBERS_CSV_PATH, "w", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
-        writer.writerow(["id", "name", "status", "join_date"])
+        writer.writerow(["id", "name", "status", "join_date", "easy_speak_id"])
         for member in members:
             writer.writerow(
                 [
@@ -118,44 +136,46 @@ def _write_members_csv(members) -> None:
                     member.name,
                     member.status,
                     member.join_date.isoformat() if member.join_date else "",
+                    member.easy_speak_id or "",
                 ]
             )
 
 
 def _compare_members(current_members, latest_members):
-    current_by_name = {member.name: member for member in current_members}
-    latest_by_name = {member.name: member for member in latest_members}
-
-    added = sorted(name for name in latest_by_name if name not in current_by_name)
-    removed = sorted(name for name in current_by_name if name not in latest_by_name)
-    status_changes = sorted(
-        (
-            name,
-            current_by_name[name].status,
-            latest_by_name[name].status,
+    current_remaining = list(current_members)
+    added: list[str] = []
+    status_changes: list[tuple[str, str, str]] = []
+    for latest_member in latest_members:
+        match = next(
+            (
+                member
+                for member in current_remaining
+                if member.id == latest_member.id
+                or member.identity_key == latest_member.identity_key
+            ),
+            None,
         )
-        for name in latest_by_name
-        if name in current_by_name and current_by_name[name].status != latest_by_name[name].status
-    )
+        if match is None:
+            added.append(latest_member.display_name)
+            continue
+        current_remaining.remove(match)
+        if match.status != latest_member.status:
+            status_changes.append(
+                (latest_member.display_name, match.status, latest_member.status)
+            )
+
+    removed = sorted(member.display_name for member in current_remaining)
+    added.sort()
+    status_changes.sort()
     return added, removed, status_changes
 
 
 def _merge_join_dates(members, join_date_members):
-    members_by_name = {member.name: member for member in members}
-
-    for member in join_date_members:
-        existing = members_by_name.get(member.name)
-        if existing is None:
-            members_by_name[member.name] = member
-        elif member.join_date and (
-            existing.join_date is None or member.join_date < existing.join_date
-        ):
-            existing.join_date = member.join_date
-
-    return list(members_by_name.values())
+    return [*members, *join_date_members]
 
 
 def sync_members_from_latest_export():
+    from src.toastmasters_vpe.identity import consolidate_members
     from src.toastmasters_vpe.parser import is_join_date_export, parse_members_list
 
     latest_export = _latest_members_export_path()
@@ -176,7 +196,9 @@ def sync_members_from_latest_export():
             continue
         valid_join_date_exports.append(export)
         join_date_members.extend(parse_members_list(str(export)))
-    latest_members = _merge_join_dates(latest_members, join_date_members)
+    latest_members, identity_diagnostics = consolidate_members(
+        _merge_join_dates(latest_members, join_date_members)
+    )
     if not latest_members:
         source = latest_export or join_date_exports[0]
         print(f"Keine Mitglieder in {source} gefunden.")
@@ -188,6 +210,19 @@ def sync_members_from_latest_export():
     sources = [latest_export.name] if latest_export else []
     sources.extend(export.name for export in valid_join_date_exports)
     print(f"-> Prüfe {', '.join(sources)} gegen {MEMBERS_CSV_PATH}")
+    print(
+        "-> Identitäten: "
+        f"{identity_diagnostics.records_processed} Datensätze, "
+        f"{identity_diagnostics.unique_identities} eindeutige Mitglieder, "
+        f"{identity_diagnostics.duplicate_records_consolidated} Duplikate "
+        "zusammengeführt"
+    )
+    if identity_diagnostics.unresolved_identity_conflicts:
+        print(
+            "-> Warnung: "
+            f"{identity_diagnostics.unresolved_identity_conflicts} "
+            "Namenskonflikte mit unterschiedlichen EasySpeak-IDs"
+        )
 
     current_join_dates = {member.name: member.join_date for member in current_members}
     latest_join_dates = {member.name: member.join_date for member in latest_members}
@@ -197,6 +232,7 @@ def sync_members_from_latest_export():
         and not removed
         and not status_changes
         and current_join_dates == latest_join_dates
+        and _members_csv_has_identity_schema()
     ):
         print("-> members.csv ist bereits aktuell")
         return latest_members
@@ -209,18 +245,21 @@ def sync_members_from_latest_export():
     return latest_members
 
 
-def _load_data():
+def _load_data(*, emit_diagnostics: bool = False):
     from src.toastmasters_vpe.models import Meeting, RoleEntry
-    from src.toastmasters_vpe.parser import parse_roles
+    from src.toastmasters_vpe.parser import (
+        discover_role_history_exports,
+        parse_roles,
+    )
     from src.toastmasters_vpe.roles import ROLE_MAP
     from src.toastmasters_vpe.stats import build_member_stats
 
     all_entries: list[RoleEntry] = []
     seen: set[str] = set()
 
-    for file in glob.glob(f"{RAW_DATA}/*Rollen nach Treffen*.html"):
+    for file in discover_role_history_exports(RAW_DATA):
         with open(file, "r", encoding="utf-8") as f:
-            parsed_rows = parse_roles(f.read())
+            parsed_rows = parse_roles(f.read(), include_member_ids=True)
 
         if not parsed_rows:
             continue
@@ -229,15 +268,17 @@ def _load_data():
             role_key = ROLE_MAP.get(row["Rolle"])
             if role_key is None:
                 continue
-            fingerprint = f"{row['Datum']}|{row['Rolle']}|{row['Mitglied']}"
-            if fingerprint in seen:
-                continue
-            all_entries.append(RoleEntry(
+            entry = RoleEntry(
                 date=row["Datum"],
                 role=row["Rolle"],
                 role_key=role_key,
                 member_name=row["Mitglied"],
-            ))
+                easy_speak_id=row.get("MitgliedID"),
+            )
+            fingerprint = entry.id
+            if fingerprint in seen:
+                continue
+            all_entries.append(entry)
             seen.add(fingerprint)
 
     meetings: dict[str, Meeting] = {}
@@ -247,6 +288,20 @@ def _load_data():
         meetings[entry.date].add_role(entry)
 
     members = _load_members()
+    member_ids = {member.id for member in members}
+    unassociated = sum(
+        1 for entry in all_entries if entry.member_id not in member_ids
+    )
+    if all_entries and unassociated == len(all_entries):
+        print(
+            "WARNUNG: Keine der importierten Rollen konnte einem Mitglied "
+            "zugeordnet werden. Die Statistiken sind nicht vertrauenswürdig."
+        )
+    if emit_diagnostics:
+        print(
+            "-> Rollen ohne zugeordnetes Mitglied: "
+            f"{unassociated} von {len(all_entries)}"
+        )
 
     all_member_stats = build_member_stats(members, all_entries)
 
@@ -256,50 +311,157 @@ def _load_data():
 def main():
     print("--- Starte Parser-Prozess (Duplikat-geschützt) ---")
     sync_members_from_latest_export()
-    all_entries, meetings, members, all_member_stats = _load_data()
+    all_entries, meetings, members, all_member_stats = _load_data(
+        emit_diagnostics=True
+    )
 
     if all_entries:
         output_path = f"{PROCESSED_DATA}/roles.csv"
         with open(output_path, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
-            writer.writerow(["id", "date", "role", "role_key", "member"])
+            writer.writerow(["id", "date", "role", "role_key", "member", "easy_speak_id"])
             for entry in all_entries:
-                writer.writerow([entry.id, entry.date, entry.role, entry.role_key, entry.member_name])
+                writer.writerow(
+                    [
+                        entry.id,
+                        entry.date,
+                        entry.role,
+                        entry.role_key,
+                        entry.member_name,
+                        entry.easy_speak_id or "",
+                    ]
+                )
         print(f"-> {len(all_entries)} unique role entries saved to {output_path}")
         print(f"-> {len(meetings)} meetings, {len(all_member_stats)} members with stats")
     else:
         print("Keine Rollendaten gefunden.")
 
 
-def show_stats(name: str):
+def _stats_overview_row(member_stats):
+    last_role = member_stats.last_seen()
+    days_since = member_stats.days_since_last_role()
+    return [
+        member_stats.member.name,
+        _format_date(member_stats.member.join_date)
+        if member_stats.member.join_date
+        else "—",
+        str(len(member_stats.role_entries)),
+        str(member_stats.count("speaker")),
+        str(member_stats.count("evaluator")),
+        last_role.strftime("%d.%m.%Y") if last_role else "—",
+        str(days_since) if days_since is not None else "—",
+        str(len(member_stats.upcoming_role_entries)),
+    ]
+
+
+def _print_stats_overview(member_stats_list, *, heading: str) -> None:
+    headers = [
+        "Name",
+        "Entry",
+        "Roles",
+        "Speeches",
+        "Evaluations",
+        "Last role",
+        "Days since",
+        "Upcoming",
+    ]
+    rows = [_stats_overview_row(member_stats) for member_stats in member_stats_list]
+    widths = [
+        max(len(header), *(len(row[index]) for row in rows))
+        for index, header in enumerate(headers)
+    ]
+
+    print(heading)
+    print(f"Members included: {len(rows)}")
+    print("")
+    print("  ".join(header.ljust(widths[index]) for index, header in enumerate(headers)))
+    print("  ".join("-" * width for width in widths))
+    for row in rows:
+        print("  ".join(value.ljust(widths[index]) for index, value in enumerate(row)))
+
+
+def _milestone_status(member_stats, role_key: str) -> str:
+    historical_date = member_stats.first_role_date(role_key)
+    if historical_date is not None:
+        return _format_date(historical_date)
+
+    planned_date = member_stats.first_upcoming_role_date(role_key)
+    if planned_date is not None:
+        return f"Planned ({_format_date(planned_date)})"
+
+    return "Not recorded"
+
+
+def show_stats(name: str | None = None) -> int:
+    from src.toastmasters_vpe.identity import normalize_member_name
+
     _, _, _, all_member_stats = _load_data()
 
-    match = next((s for s in all_member_stats if s.member.name.lower() == name.lower()), None)
-    if match is None:
-        print(f"Member '{name}' not found.")
-        sys.exit(1)
+    if name is None:
+        active_members = sorted(
+            (
+                member_stats
+                for member_stats in all_member_stats
+                if member_stats.member.is_active
+            ),
+            key=lambda member_stats: member_stats.member.name.casefold(),
+        )
+        _print_stats_overview(
+            active_members,
+            heading="=== Member statistics overview ===",
+        )
+        return 0
 
-    ms = match
+    query = normalize_member_name(name).casefold()
+    matches = sorted(
+        (
+            member_stats
+            for member_stats in all_member_stats
+            if query in member_stats.member.display_name.casefold()
+        ),
+        key=lambda member_stats: member_stats.member.display_name.casefold(),
+    )
+    if not matches:
+        print(f"No members found matching '{name}'.")
+        return 1
+    if len(matches) > 1:
+        _print_stats_overview(
+            matches,
+            heading=f"=== Members matching '{name}' ===",
+        )
+        return 0
+
+    ms = matches[0]
     print(f"Stats for {ms.member.name}")
     print(f"  Speeches:    {ms.count('speaker')}")
     print(f"  Evaluations: {ms.count('evaluator')}")
     print(f"  TT Master:   {ms.count('table_topics_master')}")
-    print(f"  Last seen:   {ms.last_seen()}")
-    print(f"  Days since:  {ms.days_since_last_role()}")
+    print(f"  Last recorded role: {_format_date(ms.last_seen())}")
+    print(f"  Days since:         {ms.days_since_last_role() if ms.last_seen() else '—'}")
     print(f"  Last 90 days: {ms.roles_last_days(90)} roles")
     print(f"  Total roles: {len(ms.role_entries)}")
     print("")
     print("Development:")
-    print(f"  Entry date:  {_format_date(ms.member.join_date)}")
-    if ms.first_speech_date():
-        print(f"  First speech: {_format_date(ms.first_speech_date())}")
-    elif ms.first_upcoming_role_date("speaker"):
-        print(f"  First speech: planned for {_format_date(ms.first_upcoming_role_date('speaker'))}")
+    print(f"  Entry date:       {_format_date(ms.member.join_date)}")
+    print(f"  First speech:     {_milestone_status(ms, 'speaker')}")
+    print(f"  First evaluation: {_milestone_status(ms, 'evaluator')}")
+    print(f"  TT Master:        {_milestone_status(ms, 'table_topics_master')}")
+    print(f"  Toastmaster:      {_milestone_status(ms, 'toastmaster')}")
+    print("")
+    print("Upcoming roles:")
+    upcoming_roles = sorted(
+        ms.upcoming_role_entries,
+        key=lambda entry: (date.fromisoformat(entry.date), entry.role.casefold()),
+    )
+    if not upcoming_roles:
+        print("  No upcoming roles recorded.")
     else:
-        print("  First speech: open")
-    print(f"  First evaluation: {_format_date(ms.first_role_date('evaluator'))}")
-    print(f"  TT Master: {_format_date(ms.first_role_date('table_topics_master'))}")
-    print(f"  Toastmaster: {_format_date(ms.first_role_date('toastmaster'))}")
+        for entry in upcoming_roles:
+            print(
+                f"  {date.fromisoformat(entry.date).strftime('%d.%m.%Y')}  "
+                f"{entry.role}"
+            )
+    return 0
 
 
 def show_inactivity():
@@ -641,13 +803,7 @@ def dispatch(argv: list[str]) -> int:
         return 0
 
     if command == "stats":
-        if len(argv) < 2:
-            print("Missing member name for stats command.")
-            print("")
-            print_help()
-            return 1
-        show_stats(" ".join(argv[1:]))
-        return 0
+        return show_stats(" ".join(argv[1:]) if len(argv) > 1 else None)
 
     if command == "inactivity":
         show_inactivity()

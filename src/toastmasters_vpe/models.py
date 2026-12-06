@@ -4,6 +4,8 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import date as Date
 
+from .identity import member_identity_key, normalize_member_name
+
 _NS = uuid.UUID("a1b2c3d4-e5f6-7890-abcd-ef1234567890")
 
 
@@ -16,10 +18,21 @@ class Member:
     name: str
     status: str = "Active Member"
     join_date: Date | None = None
+    easy_speak_id: str | None = None
 
     @property
     def id(self) -> str:
-        return _stable_id(self.name)
+        if self.easy_speak_id:
+            return _stable_id("easy_speak", self.easy_speak_id)
+        return _stable_id("name", member_identity_key(self.name))
+
+    @property
+    def identity_key(self) -> str:
+        return member_identity_key(self.name)
+
+    @property
+    def display_name(self) -> str:
+        return normalize_member_name(self.name)
 
     @property
     def is_active(self) -> bool:
@@ -32,14 +45,17 @@ class RoleEntry:
     role: str        # display name from easySpeak
     role_key: str    # canonical key from ROLE_MAP
     member_name: str
+    easy_speak_id: str | None = None
 
     @property
     def id(self) -> str:
-        return _stable_id(self.date, self.role, self.member_name)
+        return _stable_id(self.date, self.role, self.member_id)
 
     @property
     def member_id(self) -> str:
-        return _stable_id(self.member_name)
+        if self.easy_speak_id:
+            return _stable_id("easy_speak", self.easy_speak_id)
+        return _stable_id("name", member_identity_key(self.member_name))
 
 
 @dataclass

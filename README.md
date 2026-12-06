@@ -17,8 +17,9 @@ The assistant reads easySpeak HTML exports from `data/raw/`:
 - To import registration dates, also put member-list exports containing an
   **Anmeldedatum** column in either `data/raw/` or `data/raw/Mitglieder/`.
   Their filenames must contain both `Mitgliederliste` and `Anmeldedatum`.
-- Put **Rollen nach Treffen** exports directly in `data/raw/`. Multiple
-  exports are combined, and duplicate role assignments are ignored.
+- Put **Rollen nach Treffen** exports anywhere below `data/raw/`. Nested
+  directories are scanned recursively; multiple exports are combined and
+  duplicate role assignments are ignored.
 
 The parser expects HTML exports, not CSV files. The folder locations and
 filename filters above are enforced by the code.
@@ -27,12 +28,25 @@ Running the processing step refreshes the generated files in
 `data/processed/`:
 
 - `members.csv` contains the current members, their active/inactive status, and
-  their easySpeak registration date when available.
+  their easySpeak registration date when available. It also stores the stable
+  easySpeak profile ID when the export provides one.
 - `roles.csv` contains the consolidated role history.
 
 Do not edit these CSV files by hand; refresh the source exports and run the
 processing step again instead. The reports read the raw exports and processed
 member data, so add new easySpeak exports before using a report.
+
+Member identity handling is centralised during import. The parser removes
+known easySpeak display artefacts such as enumeration prefixes, checkmarks,
+invisible formatting characters, and repeated whitespace. When available,
+the stable profile ID from the easySpeak link is preferred; otherwise the
+case-insensitive normalised full name is used. Records with conflicting
+profile IDs are kept separate and reported as an import warning. Re-run
+`python main.py` after applying this fix so existing processed CSV files are
+rebuilt with the stable IDs and consolidated role assignments.
+The processing output also reports how many records were processed, identities
+consolidated, conflicts found, and role assignments that could not be linked to
+the current member export.
 
 ## Requirements and setup
 
@@ -81,7 +95,15 @@ the same person can appear in more than one open-role shortlist.
 
 - `python main.py /help` shows all available commands.
 - `python main.py` or `python main.py run` parses the raw easySpeak exports, checks the newest regular `data/raw/Mitglieder/*.html` export against `data/processed/members.csv`, and writes processed CSV files. It also combines every `*Mitgliederliste*Anmeldedatum*.html` export in `data/raw/` and `data/raw/Mitglieder/`, so newly added members and their registration dates are included.
-- `python main.py /stats "Member Name"` shows role statistics and development milestones for one member.
+- `python main.py /stats` shows a compact overview of all active members,
+  including historical roles, speeches, evaluations, last recorded role, and
+  upcoming assignments.
+- `python main.py /stats "Member Name"` shows detailed statistics for one
+  member. The name may be a case-insensitive partial match; multiple matches
+  produce a compact overview. The detailed view separates historical counts
+  from upcoming assignments and shows planned development milestones.
+  Statistics use the existing processed member data, so run `python main.py`
+  after importing a new EasySpeak member export.
 - `python main.py /inactivity` lists members by inactivity.
 - `python main.py /radar` lists active members in grouped contact categories based on easySpeak role history.
 - `python main.py /radar --top 5` shows the highest-priority outreach cases as an action list.

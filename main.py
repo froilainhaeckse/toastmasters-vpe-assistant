@@ -4,7 +4,7 @@ import os
 import re
 import sys
 import textwrap
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 RAW_DATA = Path("data/raw")
@@ -33,6 +33,7 @@ def print_help() -> None:
     print("  /newcomers             Show first-speech progress for new members")
     print("  /development           Show development overview for active members")
     print("  /recommendations       Suggest members for key meeting roles")
+    print("  /coverage [arguments]  Check meeting coverage and missing role data")
     print("")
     print("Notes:")
     print("  - Running without a command is the same as `run`.")
@@ -495,6 +496,135 @@ def show_recommendations():
                 print("  Keine geeigneten Kandidat:innen gefunden.")
 
 
+def _parse_coverage_args(args: list[str]) -> tuple[date | None, date | None]:
+    if len(args) % 2:
+        print("Usage: /coverage [--from YYYY-MM-DD] [--to YYYY-MM-DD]")
+        raise ValueError
+
+    values: dict[str, date | None] = {"--from": None, "--to": None}
+    for index in range(0, len(args), 2):
+        option, value = args[index], args[index + 1]
+        if option not in values or values[option] is not None:
+            print("Usage: /coverage [--from YYYY-MM-DD] [--to YYYY-MM-DD]")
+            raise ValueError
+        try:
+            values[option] = date.fromisoformat(value)
+        except ValueError:
+            print(f"Invalid date for {option}: {value}")
+            raise ValueError
+
+    if values["--from"] and values["--to"] and values["--from"] > values["--to"]:
+        print("The --from date must not be after --to.")
+        raise ValueError
+    return values["--from"], values["--to"]
+
+
+def show_coverage(args: list[str]) -> int:
+    from src.toastmasters_vpe.meeting_coverage import (
+        ClubConfigError,
+        analyze_coverage,
+        limit_to_historical_range,
+        load_club_config,
+        load_role_history_exports,
+        source_coverage_dates,
+    )
+
+    try:
+        requested_start, requested_end = _parse_coverage_args(args)
+        config = load_club_config()
+        imported = load_role_history_exports(RAW_DATA)
+    except (ClubConfigError, OSError, ValueError):
+        return 1
+
+    today = date.today()
+    include_today = requested_end is not None and requested_end >= today
+    source_range = source_coverage_dates(
+        imported.meeting_dates,
+        today=today,
+        include_today=include_today,
+    )
+
+    if requested_start is None:
+        if source_range is None:
+            print(
+                "Could not determine a source coverage range. "
+                "Use /coverage --from YYYY-MM-DD --to YYYY-MM-DD."
+            )
+            return 1
+        requested_start = max(source_range[0], config.schedule_start)
+    if requested_end is None:
+        if source_range is None:
+            print(
+                "Could not determine a source coverage range. "
+                "Use /coverage --from YYYY-MM-DD --to YYYY-MM-DD."
+            )
+            return 1
+        requested_end = source_range[1]
+
+    historical_range = limit_to_historical_range(
+        requested_start,
+        requested_end,
+        today=today,
+        include_today=include_today,
+    )
+    if historical_range is None:
+        print("The requested range contains no historical meeting dates.")
+        return 1
+    start_date, end_date = historical_range
+    if (start_date, end_date) != (requested_start, requested_end):
+        print(
+            f"Note: future dates are excluded from coverage analysis; "
+            f"analysing {start_date.isoformat()} through {end_date.isoformat()}."
+        )
+
+    report = analyze_coverage(
+        start_date,
+        end_date,
+        config,
+        source_meeting_dates=imported.meeting_dates,
+        role_entries=imported.role_entries,
+    )
+
+    print("MEETING COVERAGE")
+    print(
+        f"Period: {report.start_date.strftime('%d.%m.%Y')} - "
+        f"{report.end_date.strftime('%d.%m.%Y')}"
+    )
+    print("")
+    print(f"Expected regular meetings: {len(report.expected_regular_dates)}")
+    print(f"Documented regular meetings: {len(report.documented_regular_dates)}")
+    print(f"Missing role data: {len(report.missing_role_data_dates)}")
+    print(f"Cancelled meetings: {len(report.cancelled_dates)}")
+    print(f"Additional meetings: {len(report.additional_dates)}")
+    print(f"Coverage: {report.coverage_percentage:.0f}%")
+    print("")
+    print("Meeting overview")
+    print("-" * 56)
+    for meeting in report.meetings:
+        print(
+            f"{meeting.meeting_date.strftime('%d.%m.%Y')}  "
+            f"{meeting.status:<24} {meeting.role_count} roles"
+        )
+
+    print("")
+    print("Dates requiring investigation:")
+    if report.missing_role_data_dates:
+        for meeting_date in report.missing_role_data_dates:
+            if meeting_date in report.source_without_roles_dates:
+                detail = "source date present, no roles"
+            else:
+                detail = "no source date"
+            print(f"- {meeting_date.strftime('%d.%m.%Y')} ({detail})")
+    else:
+        print("- None")
+    print("")
+    print(
+        "Note: Missing role data does not necessarily mean that the meeting "
+        "did not take place."
+    )
+    return 0
+
+
 def dispatch(argv: list[str]) -> int:
     if not argv:
         main()
@@ -545,6 +675,9 @@ def dispatch(argv: list[str]) -> int:
     if command in {"recommendations", "recommend", "recs"}:
         show_recommendations()
         return 0
+
+    if command == "coverage":
+        return show_coverage(argv[1:])
 
     print(f"Unknown command: {argv[0]}")
     print("")

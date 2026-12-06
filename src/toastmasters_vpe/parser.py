@@ -40,6 +40,30 @@ def _strip_html(value: str) -> str:
     return " ".join(text.split())
 
 
+def parse_meeting_dates(html_content: str) -> list[date]:
+    """Return all meeting dates represented by role-table columns."""
+    meeting_dates: set[date] = set()
+
+    for table_match in _TABLE_RE.finditer(html_content):
+        rows = list(_ROW_RE.finditer(table_match.group("body")))
+        if not rows:
+            continue
+
+        header_cells = [
+            _strip_html(cell.group("body"))
+            for cell in _CELL_RE.finditer(rows[0].group("body"))
+        ]
+        if not header_cells or header_cells[0] != "Name":
+            continue
+
+        for value in header_cells[1:]:
+            parsed_date = parse_date(value)
+            if parsed_date is not None:
+                meeting_dates.add(parsed_date)
+
+    return sorted(meeting_dates)
+
+
 def parse_roles(html_content: str) -> list[dict[str, str]]:
     title_match = re.search(
         r'<span class="smalltitle">\[(?P<title>.*?)\]</span>',

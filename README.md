@@ -36,8 +36,8 @@ member data, so add new easySpeak exports before using a report.
 
 ## Requirements and setup
 
-The project requires **Python 3.12 or newer** and has no runtime dependencies
-listed in `pyproject.toml`.
+The project requires **Python 3.12 or newer** and uses PyYAML for the club
+configuration file.
 
 ```bash
 git clone <repository-url>
@@ -92,11 +92,62 @@ the same person can appear in more than one open-role shortlist.
   already signed up for a meeting are excluded, and each suggested member appears in
   the shortlist for open roles. Recommendations are shown only for roles with open
   slots; they are not automatic assignments and do not resolve conflicts.
+- `python main.py /coverage` checks whether expected club meetings are represented
+  in the imported role-history exports.
+- `python main.py /coverage --from 2026-01-01 --to 2026-06-30` checks an explicit
+  inclusive date range. Future dates are excluded from historical coverage checks;
+  an explicitly requested range may include today.
+
+## Meeting coverage configuration
+
+Club-specific meeting rules are stored in `config/club.yaml`. The configuration
+supports multiple historical schedule periods, weekdays, regular monthly
+occurrences, optional occurrences, cancelled dates, and additional meetings.
+`schedule_start` is the earliest date for which the configured schedule is
+known; this prevents the first schedule period from being assumed indefinitely
+into the past.
+
+For example:
+
+```yaml
+schedule_start: "2026-01-01"
+
+meeting_schedule:
+  - valid_from: null
+    valid_until: "2026-02-28"
+    weekday: tuesday
+    occurrences: [2, 4]
+  - valid_from: "2026-03-01"
+    valid_until: null
+    weekday: tuesday
+    occurrences: [1, 3]
+    optional_occurrences: [5]
+
+meeting_exceptions:
+  cancelled: ["2026-04-07"]
+  additional: ["2026-03-10"]
+```
+
+When no date range is supplied, `/coverage` uses the earliest historical meeting
+date found in the role-table headers, bounded by `schedule_start`, and the latest
+historical source date. This is a source-data bound, not proof that EasySpeak
+exports cover every date in between. The report excludes future meetings and,
+by default, today's meeting.
+
+The report distinguishes meetings with recorded roles, source dates with no
+recognised roles, expected meetings absent from the source exports, optional
+meetings, cancelled meetings, and additional meetings. A missing role-data
+warning does not prove that the meeting did not take place; it identifies a
+date that needs manual investigation.
 
 ## Limitations and work in progress
 
 - The parser depends on EasySpeak's HTML structure and expected German role and
   column labels. Changes to exported HTML may require code changes.
+- Coverage relies on meeting dates in EasySpeak role-table column headers. The
+  export filename and page title identify the export snapshot, not a complete
+  coverage interval.
+- Role counts include only role labels currently recognised by `roles.py`.
 - Recommendations are heuristics. They do not confirm availability, send
   invitations, or prevent a person from appearing in multiple role shortlists.
 - There is no EasySpeak API integration, web interface, or persistent database;

@@ -1,8 +1,14 @@
+from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from src.toastmasters_vpe.parser import is_join_date_export, parse_members_list, parse_roles
+from src.toastmasters_vpe.parser import (
+    is_join_date_export,
+    parse_members_list,
+    parse_meeting_dates,
+    parse_roles,
+)
 
 
 class ParserTests(unittest.TestCase):
@@ -20,6 +26,21 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(
             rows,
             [{"Datum": "2026-09-01", "Rolle": "Redner", "Mitglied": "Test Member"}],
+        )
+
+    def test_parse_meeting_dates_keeps_empty_role_columns(self):
+        dates = parse_meeting_dates(
+            """
+            <table class="forumline">
+              <tr><td>Name</td><td>01 Sep. 26</td><td>15 Sep. 26</td></tr>
+              <tr><td>Redner</td><td></td><td></td></tr>
+            </table>
+            """
+        )
+
+        self.assertEqual(
+            dates,
+            [date(2026, 9, 1), date(2026, 9, 15)],
         )
 
     def test_parse_members_list_returns_members_without_bs4(self):

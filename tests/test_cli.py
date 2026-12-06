@@ -29,6 +29,7 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("/newcomers", output)
         self.assertIn("/development", output)
         self.assertIn("/recommendations", output)
+        self.assertIn("/coverage", output)
 
     def test_default_command_runs_main_pipeline(self):
         with patch.object(cli, "main") as run_main:
@@ -103,6 +104,17 @@ class DispatchTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 0)
         show_recommendations.assert_called_once_with()
+
+    def test_coverage_command_dispatches_date_arguments(self):
+        with patch.object(cli, "show_coverage", return_value=0) as show_coverage:
+            exit_code = cli.dispatch(
+                ["/coverage", "--from", "2026-01-01", "--to", "2026-03-31"]
+            )
+
+        self.assertEqual(exit_code, 0)
+        show_coverage.assert_called_once_with(
+            ["--from", "2026-01-01", "--to", "2026-03-31"]
+        )
 
     def test_radar_command_dispatches(self):
         with patch.object(cli, "show_radar") as show_radar:

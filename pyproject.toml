@@ -3,7 +3,9 @@ name = "toastmasters-vpe-assistant"
 version = "0.1.0"
 requires-python = ">=3.12"
 description = "VPE Assistant for Toastmasters"
-dependencies = []
+dependencies = [
+    "PyYAML>=6.0",
+]
 
 [build-system]
 requires = ["setuptools>=61"]

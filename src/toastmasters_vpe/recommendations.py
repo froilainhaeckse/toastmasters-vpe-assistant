@@ -1,16 +1,13 @@
 from __future__ import annotations
 
-import calendar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import date
+from pathlib import Path
+import re
 
+import yaml
 
-ROTATION_HIGH_DAYS = 180
-ROTATION_MEDIUM_DAYS = 90
-ENGAGEMENT_WINDOW_DAYS = 90
-NEW_MEMBER_WINDOW_DAYS = 365
-MAX_RECENT_ROLES = 3
-LEADERSHIP_COOLDOWN_MEETINGS = 2
+from .roles import ROLE_MAP
 
 
 @dataclass(frozen=True)
@@ -18,18 +15,22 @@ class RoleProfile:
     role_key: str
     label: str
     slots_per_meeting: int = 1
-    invitation_limit: int = 3
-    minimum_total_roles: int = 0
 
 
 @dataclass(frozen=True)
-class SuitabilityScore:
-    development_priority: int
-    newcomer_priority: int
-    rotation_priority: int
-    engagement_adjustment: int
-    inactivity_adjustment: int
-    total_score: int
+class DevelopmentGuideline:
+    basic: dict[str, object]
+    preferred: dict[str, object]
+
+
+@dataclass(frozen=True)
+class RecommendationSettings:
+    default_role_keys: tuple[str, ...]
+    supporting_role_keys: tuple[str, ...]
+    excluded_role_keys: tuple[str, ...]
+    excluded_member_name_patterns: tuple[str, ...]
+    display_limit: int
+    recent_activity_days: int
 
 
 @dataclass(frozen=True)
@@ -37,520 +38,477 @@ class RoleRecommendation:
     member_name: str
     role_key: str
     role_label: str
-    suitability_score: int
-    scoring: SuitabilityScore
-    total_roles: int
+    category: str
+    guideline_level: str | None
     prior_role_count: int
     days_since_any_role: int | None
     days_since_same_role: int | None
-    recent_roles_90: int
-    selection_basis: str
-    rationale: str
+    days_since_relevant_role: int | None
+    relevant_role_counts: tuple[tuple[str, int], ...]
+    upcoming_assignments: tuple[str, ...]
+    nearby_assignments: tuple[str, ...]
+    upcoming_same_role: bool
+    activity_category: str
 
 
 @dataclass(frozen=True)
 class MeetingRecommendations:
     meeting_date: date
     role_recommendations: dict[str, list[RoleRecommendation]]
+    assigned_members: dict[str, tuple[str, ...]]
+    open_slots: dict[str, int]
 
 
-ROLE_PROFILES: tuple[RoleProfile, ...] = (
-    RoleProfile("general_evaluator", "General Evaluator", minimum_total_roles=5),
-    RoleProfile("toastmaster", "Toastmaster", minimum_total_roles=5),
-    RoleProfile("evaluator", "Evaluator", slots_per_meeting=3),
-    RoleProfile("table_topics_master", "Table Topics Master", minimum_total_roles=2),
-    RoleProfile("speaker", "Speaker", slots_per_meeting=3),
-    RoleProfile("timer", "Timer", invitation_limit=2),
-    RoleProfile("grammarian", "Grammarian", invitation_limit=2),
+ROLE_PROFILES: tuple[RoleProfile, ...] = tuple(
+    RoleProfile(
+        role_key=role_key,
+        label=label,
+        slots_per_meeting=3 if role_key in {"speaker", "evaluator"} else 1,
+    )
+    for label, role_key in ROLE_MAP.items()
+)
+ROLE_PROFILE_MAP = {profile.role_key: profile for profile in ROLE_PROFILES}
+DEFAULT_ROLE_KEYS = (
+    "speaker",
+    "evaluator",
+    "table_topics_master",
+    "toastmaster",
+    "general_evaluator",
+)
+DEFAULT_SUPPORTING_ROLE_KEYS = tuple(
+    profile.role_key
+    for profile in ROLE_PROFILES
+    if profile.role_key not in DEFAULT_ROLE_KEYS
+    and profile.role_key != "president"
 )
 
-ROLE_PROFILE_MAP = {profile.role_key: profile for profile in ROLE_PROFILES}
-LEADERSHIP_ROLE_KEYS = {"toastmaster", "general_evaluator"}
+
+def _load_club_config(path: str | Path = "config/club.yaml") -> dict:
+    config_path = Path(path)
+    try:
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ValueError(f"Could not read development configuration: {exc}") from exc
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Could not parse development configuration: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise ValueError("Club configuration must contain a YAML mapping.")
+    return raw
+
+
+def load_development_guidelines(
+    path: str | Path = "config/club.yaml",
+) -> dict[str, DevelopmentGuideline]:
+    raw = _load_club_config(path)
+    raw_guidelines = raw.get("development_guidelines", {})
+    if not isinstance(raw_guidelines, dict):
+        raise ValueError("development_guidelines must be a YAML mapping.")
+
+    guidelines: dict[str, DevelopmentGuideline] = {}
+    for role_key, value in raw_guidelines.items():
+        if role_key not in ROLE_PROFILE_MAP:
+            raise ValueError(
+                f"development_guidelines contains unknown role key {role_key!r}."
+            )
+        if not isinstance(value, dict):
+            raise ValueError(f"Guideline for {role_key} must be a YAML mapping.")
+        basic = value.get("basic", {})
+        preferred = value.get("preferred", {})
+        for level, criteria in (("basic", basic), ("preferred", preferred)):
+            if not isinstance(criteria, dict):
+                raise ValueError(f"{role_key}.{level} must be a YAML mapping.")
+            for field in ("speeches", "evaluations"):
+                threshold = criteria.get(field, 0)
+                if not isinstance(threshold, int) or threshold < 0:
+                    raise ValueError(
+                        f"{role_key}.{level}.{field} must be a non-negative integer."
+                    )
+            for field in ("roles", "any_roles"):
+                role_values = criteria.get(field, [])
+                if (
+                    not isinstance(role_values, list)
+                    or not all(item in ROLE_PROFILE_MAP for item in role_values)
+                ):
+                    raise ValueError(
+                        f"{role_key}.{level}.{field} must list known role keys."
+                    )
+        guidelines[role_key] = DevelopmentGuideline(
+            basic=dict(basic),
+            preferred=dict(preferred),
+        )
+
+    return guidelines
+
+
+def load_recommendation_settings(
+    path: str | Path = "config/club.yaml",
+) -> RecommendationSettings:
+    raw = _load_club_config(path)
+    raw_settings = raw.get("recommendations", {})
+    if not isinstance(raw_settings, dict):
+        raise ValueError("recommendations must be a YAML mapping.")
+
+    def role_keys(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+        values = raw_settings.get(name, list(default))
+        if (
+            not isinstance(values, list)
+            or not all(isinstance(value, str) and value in ROLE_PROFILE_MAP for value in values)
+        ):
+            raise ValueError(f"recommendations.{name} must list known role keys.")
+        return tuple(dict.fromkeys(values))
+
+    display_limit = raw_settings.get("display_limit", 5)
+    if not isinstance(display_limit, int) or display_limit <= 0:
+        raise ValueError("recommendations.display_limit must be a positive integer.")
+    recent_activity_days = raw_settings.get("recent_activity_days", 90)
+    if not isinstance(recent_activity_days, int) or recent_activity_days < 0:
+        raise ValueError(
+            "recommendations.recent_activity_days must be a non-negative integer."
+        )
+
+    patterns = raw_settings.get(
+        "excluded_member_name_patterns",
+        [r"^(gast|guest)\b"],
+    )
+    if not isinstance(patterns, list) or not all(isinstance(pattern, str) for pattern in patterns):
+        raise ValueError(
+            "recommendations.excluded_member_name_patterns must list strings."
+        )
+    for pattern in patterns:
+        try:
+            re.compile(pattern, re.IGNORECASE)
+        except re.error as exc:
+            raise ValueError(
+                f"Invalid excluded member name pattern {pattern!r}: {exc}"
+            ) from exc
+
+    return RecommendationSettings(
+        default_role_keys=role_keys("default_role_keys", DEFAULT_ROLE_KEYS),
+        supporting_role_keys=role_keys(
+            "supporting_role_keys",
+            DEFAULT_SUPPORTING_ROLE_KEYS,
+        ),
+        excluded_role_keys=role_keys("excluded_role_keys", ("president",)),
+        excluded_member_name_patterns=tuple(patterns),
+        display_limit=display_limit,
+        recent_activity_days=recent_activity_days,
+    )
+
+
+def _meets_guideline(member_stats, criteria: dict[str, object]) -> bool:
+    if member_stats.count("speaker") < criteria.get("speeches", 0):
+        return False
+    if member_stats.count("evaluator") < criteria.get("evaluations", 0):
+        return False
+    if any(
+        member_stats.count(role_key) == 0
+        for role_key in criteria.get("roles", [])
+    ):
+        return False
+    any_roles = criteria.get("any_roles", [])
+    if any_roles and not any(member_stats.count(role_key) > 0 for role_key in any_roles):
+        return False
+    return True
+
+
+def _guideline_level(
+    member_stats,
+    guideline: DevelopmentGuideline,
+) -> str | None:
+    if not guideline.basic and not guideline.preferred:
+        return "basic"
+    if _meets_guideline(member_stats, guideline.preferred):
+        return "preferred"
+    if _meets_guideline(member_stats, guideline.basic):
+        return "basic"
+    return None
 
 
 def _days_since_role(member_stats, role_key: str) -> int | None:
-    matching_dates = [
-        date.fromisoformat(entry.date)
-        for entry in member_stats.role_entries
-        if entry.role_key == role_key
-    ]
-    if not matching_dates:
+    last_date = member_stats.last_role_date(role_key)
+    if last_date is None:
         return None
-    return (member_stats.as_of_date - max(matching_dates)).days
+    return (member_stats.as_of_date - last_date).days
 
 
-def _months_ago(reference_date: date, months: int) -> date:
-    month_index = reference_date.month - 1 - months
-    year = reference_date.year + (month_index // 12)
-    month = (month_index % 12) + 1
-    day = min(reference_date.day, calendar.monthrange(year, month)[1])
-    return date(year, month, day)
+def _activity_category(member_stats, recent_activity_days: int) -> str:
+    days_since_any_role = member_stats.days_since_last_role()
+    if days_since_any_role is None:
+        return "none"
+    if days_since_any_role <= recent_activity_days:
+        return "recent"
+    return "less_recent"
 
 
-def _has_role_since(member_stats, role_key: str, cutoff: date) -> bool:
-    return any(
-        entry.role_key == role_key and date.fromisoformat(entry.date) >= cutoff
-        for entry in member_stats.role_entries
-    )
-
-
-def _has_leadership_role_since(member_stats, cutoff: date) -> bool:
-    leadership_role_keys = {
-        "toastmaster",
-        "general_evaluator",
-        "table_topics_master",
-    }
-    return any(
-        entry.role_key in leadership_role_keys
-        and date.fromisoformat(entry.date) >= cutoff
-        for entry in member_stats.role_entries
-    )
-
-
-def _plural(count: int, singular: str, plural: str) -> str:
-    return singular if count == 1 else plural
-
-
-def _build_rationale(
+def _days_since_relevant_role(
     member_stats,
-    profile: RoleProfile,
-    scoring: SuitabilityScore,
-    total_roles: int,
-    prior_role_count: int,
-    days_since_same_role: int | None,
-) -> str:
-    meeting_count = len(member_stats.meeting_dates())
-    speech_count = member_stats.count("speaker")
-    evaluator_count = member_stats.count("evaluator")
+    criteria: dict[str, object],
+) -> int | None:
+    role_keys = set(criteria.get("roles", [])) | set(criteria.get("any_roles", []))
+    if "speeches" in criteria:
+        role_keys.add("speaker")
+    if "evaluations" in criteria:
+        role_keys.add("evaluator")
+    dates = [
+        entry.date
+        for entry in member_stats.role_entries
+        if entry.role_key in role_keys
+    ]
+    if not dates:
+        return None
+    return (
+        member_stats.as_of_date
+        - max(date.fromisoformat(entry_date) for entry_date in dates)
+    ).days
 
-    if profile.role_key == "evaluator":
-        readiness = (
-            f"Hat bereits {speech_count} {_plural(speech_count, 'Rede', 'Reden')} "
-            "gehalten und bringt damit eigene Rednerfahrung mit."
-        )
-    elif profile.role_key == "general_evaluator":
-        readiness = (
-            f"Hat bereits {evaluator_count} "
-            f"{_plural(evaluator_count, 'Evaluation', 'Evaluationen')} übernommen "
-            "und kann darauf aufbauend die Gesamtbewertung leiten."
-        )
-    elif profile.role_key == "toastmaster":
-        readiness = (
-            f"Hat {speech_count} {_plural(speech_count, 'Rede', 'Reden')} und "
-            f"{evaluator_count} "
-            f"{_plural(evaluator_count, 'Evaluation', 'Evaluationen')} "
-            "übernommen und erfüllt damit die Voraussetzungen für die Moderation."
-        )
-    elif total_roles:
-        readiness = (
-            f"Hat bereits {total_roles} {_plural(total_roles, 'Rolle', 'Rollen')} "
-            f"in {meeting_count} {_plural(meeting_count, 'Treffen', 'Treffen')} "
-            "übernommen."
-        )
-    else:
-        readiness = (
-            "Ist ein aktives Mitglied, hat aber noch keine dokumentierte "
-            "Teilnahmehistorie; Interesse und Verfügbarkeit bitte vorher klären."
-        )
 
-    if prior_role_count == 0:
-        first_time = (
-            f"Erstmals {profile.label}: ein klarer Entwicklungsschritt."
-        )
-    else:
-        first_time = (
-            f"Nicht erstmalig: {profile.label} bereits "
-            f"{prior_role_count} Mal übernommen."
-        )
-
-    if days_since_same_role is None:
-        similar_role_timing = "Letzte vergleichbare Rolle: bislang nie übernommen."
-    else:
-        similar_role_timing = (
-            f"Letzte vergleichbare Rolle: vor {days_since_same_role} Tagen."
-        )
-
-    recent_roles = member_stats.roles_last_days(ENGAGEMENT_WINDOW_DAYS)
-    activity_level = (
-        f"Aktivität der letzten {ENGAGEMENT_WINDOW_DAYS} Tage: "
-        f"{recent_roles} {_plural(recent_roles, 'Rolle', 'Rollen')}."
+def _relevant_role_counts(
+    member_stats,
+    criteria: dict[str, object],
+) -> tuple[tuple[str, int], ...]:
+    counts: list[tuple[str, int]] = []
+    if "speeches" in criteria:
+        counts.append(("speeches", member_stats.count("speaker")))
+    if "evaluations" in criteria:
+        counts.append(("evaluations", member_stats.count("evaluator")))
+    role_keys = set(criteria.get("roles", [])) | set(criteria.get("any_roles", []))
+    counts.extend(
+        (role_key, member_stats.count(role_key))
+        for role_key in sorted(role_keys)
     )
-    if recent_roles > MAX_RECENT_ROLES:
-        activity_level += " Hohe aktuelle Auslastung wird berücksichtigt."
-
-    return " ".join(
-        (readiness, first_time, similar_role_timing, activity_level, _score_summary(scoring))
-    )
+    return tuple(counts)
 
 
-def _score_summary(scoring: SuitabilityScore) -> str:
-    score_summary = (
-        "Eignungswert: "
-        f"Entwicklung {scoring.development_priority}/3, "
-        f"Neue Mitglieder {scoring.newcomer_priority}/3, "
-        f"Rotation {scoring.rotation_priority}/2"
-    )
-    if scoring.engagement_adjustment:
-        score_summary += (
-            f", aktuelle Auslastung {scoring.engagement_adjustment} "
-            f"(mehr als {MAX_RECENT_ROLES} Rollen in "
-            f"{ENGAGEMENT_WINDOW_DAYS} Tagen)"
+def _upcoming_assignments(member_stats) -> tuple[str, ...]:
+    return tuple(
+        f"{entry.date} {entry.role}"
+        for entry in sorted(
+            member_stats.upcoming_role_entries,
+            key=lambda entry: (entry.date, entry.role.casefold()),
         )
-    if scoring.inactivity_adjustment:
-        score_summary += (
-            f", fehlende aktuelle Aktivität {scoring.inactivity_adjustment} "
-            f"(keine Rolle oder geplante Rolle in {ENGAGEMENT_WINDOW_DAYS} Tagen)"
-        )
-    score_summary += f", gesamt {scoring.total_score}."
-
-    return score_summary
-
-
-def _with_updated_score_summary(rationale: str, scoring: SuitabilityScore) -> str:
-    return f"{rationale.rsplit(' Eignungswert:', 1)[0]} {_score_summary(scoring)}"
-
-
-def _development_priority(member_stats, profile: RoleProfile, role_count: int) -> int:
-    speaker_count = member_stats.count("speaker")
-    evaluator_count = member_stats.count("evaluator")
-
-    if profile.role_key == "evaluator" and role_count == 0 and speaker_count:
-        return 3
-    if (
-        profile.role_key == "general_evaluator"
-        and role_count == 0
-        and evaluator_count >= 3
-    ):
-        return 3
-    if (
-        profile.role_key == "toastmaster"
-        and role_count == 0
-        and speaker_count
-        and evaluator_count
-    ):
-        return 3
-    if profile.role_key == "speaker" and role_count == 0:
-        return 2
-    if role_count == 0:
-        return 2
-    if role_count < 2:
-        return 1
-    return 0
-
-
-def _newcomer_priority(member_stats) -> int:
-    join_date = member_stats.member.join_date
-    if join_date is None:
-        return 0
-
-    days_since_joining = (member_stats.as_of_date - join_date).days
-    if not 0 <= days_since_joining <= NEW_MEMBER_WINDOW_DAYS:
-        return 0
-    if days_since_joining <= 90:
-        return 3
-    if days_since_joining <= 180:
-        return 2
-    return 1
-
-
-def _rotation_priority(
-    days_since_same_role: int | None,
-) -> int:
-    if days_since_same_role is None:
-        return 0
-    if days_since_same_role > ROTATION_HIGH_DAYS:
-        return 2
-    if days_since_same_role > ROTATION_MEDIUM_DAYS:
-        return 1
-    return 0
+    )
 
 
 def recommend_members_for_role(
     member_stats_list,
     role_key: str,
-    limit: int = 3,
+    *,
     excluded_member_names: set[str] | None = None,
-    adjacent_assigned_member_names: set[str] | None = None,
+    nearby_assignments: dict[str, tuple[str, ...]] | None = None,
+    development_guidelines: dict[str, DevelopmentGuideline] | None = None,
+    excluded_member_name_patterns: tuple[str, ...] = (),
+    recent_activity_days: int | None = None,
 ) -> list[RoleRecommendation]:
     profile = ROLE_PROFILE_MAP[role_key]
-    recommendations: list[RoleRecommendation] = []
+    guidelines = development_guidelines or load_development_guidelines()
+    if recent_activity_days is None:
+        recent_activity_days = load_recommendation_settings().recent_activity_days
+    guideline = guidelines.get(role_key, DevelopmentGuideline({}, {}))
     excluded_member_names = excluded_member_names or set()
+    nearby_assignments = nearby_assignments or {}
+    excluded_patterns = tuple(
+        re.compile(pattern, re.IGNORECASE)
+        for pattern in excluded_member_name_patterns
+    )
+    recommendations: list[RoleRecommendation] = []
 
     for member_stats in member_stats_list:
         if (
             not member_stats.member.is_active
             or member_stats.member.name in excluded_member_names
-        ):
-            continue
-
-        total_roles = len(member_stats.role_entries)
-        is_recent_member = _newcomer_priority(member_stats) > 0
-        if total_roles < profile.minimum_total_roles or (
-            total_roles == 0 and not is_recent_member
-        ):
-            continue
-        if (
-            profile.role_key == "evaluator"
-            and (
-                member_stats.count("speaker") < 2
-                or not _has_role_since(
-                    member_stats,
-                    "speaker",
-                    _months_ago(member_stats.as_of_date, 24),
-                )
-            )
-        ):
-            continue
-        if (
-            profile.role_key == "toastmaster"
-            and (
-                member_stats.count("speaker") == 0
-                or member_stats.count("evaluator") == 0
-                or total_roles < 5
-            )
-        ):
-            continue
-        if (
-            profile.role_key == "general_evaluator"
-            and (
-                member_stats.count("evaluator") < 3
-                or total_roles < 5
-                or not _has_leadership_role_since(
-                    member_stats,
-                    _months_ago(member_stats.as_of_date, 12),
-                )
+            or any(
+                pattern.search(member_stats.member.name)
+                for pattern in excluded_patterns
             )
         ):
             continue
 
         prior_role_count = member_stats.count(role_key)
-        days_since_any_role = member_stats.days_since_last_role()
-        days_since_same_role = _days_since_role(member_stats, role_key)
-        recent_roles_90 = member_stats.roles_last_days(ENGAGEMENT_WINDOW_DAYS)
-        development_priority = _development_priority(
-            member_stats,
-            profile,
-            prior_role_count,
-        )
-        newcomer_priority = _newcomer_priority(member_stats)
-        rotation_priority = _rotation_priority(
-            days_since_same_role,
-        )
-        engagement_adjustment = -1 if recent_roles_90 > MAX_RECENT_ROLES else 0
-        inactivity_adjustment = (
-            -2
-            if total_roles > 0
-            and not member_stats.has_current_engagement(ENGAGEMENT_WINDOW_DAYS)
-            else 0
-        )
-        scoring = SuitabilityScore(
-            development_priority=development_priority,
-            newcomer_priority=newcomer_priority,
-            rotation_priority=rotation_priority,
-            engagement_adjustment=engagement_adjustment,
-            inactivity_adjustment=inactivity_adjustment,
-            total_score=(
-                development_priority
-                + newcomer_priority
-                + rotation_priority
-                + engagement_adjustment
-                + inactivity_adjustment
-            ),
-        )
+        if prior_role_count:
+            category = "rotation"
+            guideline_level = None
+            relevant_criteria = {"roles": [role_key]}
+        else:
+            guideline_level = _guideline_level(member_stats, guideline)
+            if guideline_level is None:
+                continue
+            category = "development"
+            relevant_criteria = guideline.preferred if guideline_level == "preferred" else guideline.basic
 
         recommendations.append(
             RoleRecommendation(
                 member_name=member_stats.member.name,
                 role_key=role_key,
                 role_label=profile.label,
-                suitability_score=scoring.total_score,
-                scoring=scoring,
-                total_roles=total_roles,
+                category=category,
+                guideline_level=guideline_level,
                 prior_role_count=prior_role_count,
-                days_since_any_role=days_since_any_role,
-                days_since_same_role=days_since_same_role,
-                recent_roles_90=recent_roles_90,
-                selection_basis="tier",
-                rationale=_build_rationale(
+                days_since_any_role=member_stats.days_since_last_role(),
+                days_since_same_role=_days_since_role(member_stats, role_key),
+                days_since_relevant_role=_days_since_relevant_role(
                     member_stats,
-                    profile,
-                    scoring,
-                    total_roles,
-                    prior_role_count,
-                    days_since_same_role,
+                    relevant_criteria,
+                ),
+                relevant_role_counts=_relevant_role_counts(
+                    member_stats,
+                    relevant_criteria,
+                ),
+                upcoming_assignments=_upcoming_assignments(member_stats),
+                nearby_assignments=nearby_assignments.get(
+                    member_stats.member.name,
+                    (),
+                ),
+                upcoming_same_role=any(
+                    entry.role_key == role_key
+                    for entry in member_stats.upcoming_role_entries
+                ),
+                activity_category=_activity_category(
+                    member_stats,
+                    recent_activity_days,
                 ),
             )
         )
 
-    adjacent_assigned_member_names = adjacent_assigned_member_names or set()
-    has_uncommitted_alternative = any(
-        recommendation.member_name not in adjacent_assigned_member_names
-        for recommendation in recommendations
-    )
-    if has_uncommitted_alternative:
-        recommendations = [
-            _apply_adjacent_meeting_adjustment(recommendation)
-            if recommendation.member_name in adjacent_assigned_member_names
-            else recommendation
-            for recommendation in recommendations
-        ]
-
-    has_tier_a_or_b_candidate = any(
-        recommendation.scoring.development_priority >= 2
-        for recommendation in recommendations
-    )
-    if not has_tier_a_or_b_candidate:
-        recommendations = [
-            replace(
-                recommendation,
-                selection_basis="experience_fallback",
-                rationale=(
-                    f"{recommendation.rationale} Kein Kandidat erreicht "
-                    "Entwicklungs-Tier A oder B; Auswahl nach Erfahrung und "
-                    "anschließend niedriger aktueller Auslastung."
-                ),
-            )
-            for recommendation in recommendations
-        ]
-        return sorted(
-            recommendations,
-            key=lambda item: (
-                -item.scoring.inactivity_adjustment,
-                -item.scoring.newcomer_priority,
-                -item.total_roles,
-                -item.prior_role_count,
-                item.recent_roles_90,
-                -(item.days_since_same_role if item.days_since_same_role is not None else -1),
-                -(item.days_since_any_role if item.days_since_any_role is not None else -1),
-                item.member_name.casefold(),
-            ),
-        )[:limit]
-
     return sorted(
         recommendations,
-        key=lambda item: (
-            -item.scoring.inactivity_adjustment,
-            -item.scoring.development_priority,
-            -item.scoring.newcomer_priority,
-            -item.suitability_score,
-            item.recent_roles_90,
-            -(item.days_since_same_role if item.days_since_same_role is not None else -1),
-            -(item.days_since_any_role if item.days_since_any_role is not None else -1),
-            item.member_name.casefold(),
+        key=lambda recommendation: (
+            0 if recommendation.category == "rotation" else 1,
+            (
+                {"recent": 0, "less_recent": 1, "none": 2}[
+                    recommendation.activity_category
+                ],
+                -(
+                    recommendation.days_since_same_role
+                    if recommendation.days_since_same_role is not None
+                    else -1
+                ),
+            )
+            if recommendation.category == "rotation"
+            else (
+                {"recent": 0, "less_recent": 1, "none": 2}[
+                    recommendation.activity_category
+                ],
+                recommendation.guideline_level != "preferred",
+            ),
+            recommendation.member_name.casefold(),
         ),
-    )[:limit]
-
-
-def _apply_adjacent_meeting_adjustment(
-    recommendation: RoleRecommendation,
-) -> RoleRecommendation:
-    if recommendation.scoring.engagement_adjustment == -1:
-        return recommendation
-
-    scoring = SuitabilityScore(
-        development_priority=recommendation.scoring.development_priority,
-        newcomer_priority=recommendation.scoring.newcomer_priority,
-        rotation_priority=recommendation.scoring.rotation_priority,
-        engagement_adjustment=-1,
-        inactivity_adjustment=recommendation.scoring.inactivity_adjustment,
-        total_score=recommendation.scoring.total_score - 1,
-    )
-    rationale = _with_updated_score_summary(recommendation.rationale, scoring)
-    rationale += " Bereits in einem benachbarten Treffen eingeteilt."
-    return replace(
-        recommendation,
-        suitability_score=scoring.total_score,
-        scoring=scoring,
-        rationale=rationale,
     )
 
 
-def build_role_recommendations(member_stats_list, limit_per_role: int = 3) -> dict[str, list[RoleRecommendation]]:
+def build_role_recommendations(
+    member_stats_list,
+) -> dict[str, list[RoleRecommendation]]:
+    guidelines = load_development_guidelines()
     return {
         profile.role_key: recommend_members_for_role(
             member_stats_list,
             profile.role_key,
-            limit=limit_per_role,
+            development_guidelines=guidelines,
+            recent_activity_days=load_recommendation_settings().recent_activity_days,
         )
         for profile in ROLE_PROFILES
+    }
+
+
+def _nearby_assignments(
+    meetings: list,
+    meeting_index: int,
+) -> dict[str, tuple[str, ...]]:
+    assignments: dict[str, list[str]] = {}
+    for nearby_index in (meeting_index - 1, meeting_index + 1):
+        if 0 <= nearby_index < len(meetings):
+            meeting = meetings[nearby_index]
+            for entry in meeting.role_entries:
+                assignments.setdefault(entry.member_name, []).append(
+                    f"{meeting.date} {entry.role}"
+                )
+    return {
+        member_name: tuple(sorted(values))
+        for member_name, values in assignments.items()
     }
 
 
 def build_meeting_recommendations(
     member_stats_list,
     meetings,
-    limit_per_role: int = 3,
+    *,
     as_of_date: date | None = None,
+    meeting_date: date | None = None,
+    role_keys: tuple[str, ...] | None = None,
+    excluded_member_name_patterns: tuple[str, ...] = (),
 ) -> list[MeetingRecommendations]:
-    """Build independent invitation lists for each open role in upcoming meetings."""
+    """Build transparent experience and development lists for open roles."""
     current_date = as_of_date or date.today()
-    upcoming_meetings = sorted(
-        (
-            meeting
-            for meeting in meetings.values()
-            if date.fromisoformat(meeting.date) >= current_date
-        ),
-        key=lambda meeting: meeting.date,
-    )
-    recommendations_by_meeting: list[MeetingRecommendations] = []
-    leadership_assignments = {
-        role_key: [
-            {
-                entry.member_name
-                for entry in meeting.role_entries
-                if entry.role_key == role_key
-            }
-            for meeting in upcoming_meetings
-        ]
-        for role_key in LEADERSHIP_ROLE_KEYS
-    }
-    meeting_assignments = [
-        {entry.member_name for entry in meeting.role_entries}
-        for meeting in upcoming_meetings
+    all_meetings = sorted(meetings.values(), key=lambda meeting: meeting.date)
+    upcoming_meetings = [
+        meeting
+        for meeting in all_meetings
+        if date.fromisoformat(meeting.date) >= current_date
     ]
+    if meeting_date is not None:
+        upcoming_meetings = [
+            meeting
+            for meeting in upcoming_meetings
+            if date.fromisoformat(meeting.date) == meeting_date
+        ]
+    meeting_indexes = {
+        meeting.date: index for index, meeting in enumerate(all_meetings)
+    }
+    guidelines = load_development_guidelines()
+    settings = load_recommendation_settings()
+    recommendations_by_meeting: list[MeetingRecommendations] = []
 
     for meeting_index, meeting in enumerate(upcoming_meetings):
-        assigned_member_names = meeting_assignments[meeting_index].copy()
+        assigned_by_role: dict[str, tuple[str, ...]] = {}
+        open_slots: dict[str, int] = {}
         role_recommendations: dict[str, list[RoleRecommendation]] = {}
+        assigned_names = {
+            entry.member_name for entry in meeting.role_entries
+        }
+        nearby = _nearby_assignments(
+            all_meetings,
+            meeting_indexes[meeting.date],
+        )
 
-        for profile in ROLE_PROFILES:
-            assigned_to_role = sum(
-                entry.role_key == profile.role_key
-                for entry in meeting.role_entries
+        profiles = (
+            tuple(ROLE_PROFILE_MAP[role_key] for role_key in role_keys)
+            if role_keys is not None
+            else ROLE_PROFILES
+        )
+        for profile in profiles:
+            assigned_members = tuple(
+                sorted(
+                    {
+                        entry.member_name
+                        for entry in meeting.role_entries
+                        if entry.role_key == profile.role_key
+                    }
+                )
             )
-            open_slots = profile.slots_per_meeting - assigned_to_role
-            if open_slots <= 0:
+            assigned_to_role = len(assigned_members)
+            remaining_slots = profile.slots_per_meeting - assigned_to_role
+            if remaining_slots <= 0:
                 continue
 
-            excluded_member_names = assigned_member_names.copy()
-            if profile.role_key in LEADERSHIP_ROLE_KEYS:
-                cooldown_start = max(
-                    0,
-                    meeting_index - LEADERSHIP_COOLDOWN_MEETINGS,
-                )
-                cooldown_end = meeting_index
-                for nearby_assignments in leadership_assignments[profile.role_key][
-                    cooldown_start:cooldown_end
-                ]:
-                    excluded_member_names.update(nearby_assignments)
-
-            nearby_assignments = set()
-            for nearby_index in (meeting_index - 1, meeting_index + 1):
-                if 0 <= nearby_index < len(meeting_assignments):
-                    nearby_assignments.update(meeting_assignments[nearby_index])
-
+            assigned_by_role[profile.role_key] = assigned_members
+            open_slots[profile.role_key] = remaining_slots
             role_recommendations[profile.role_key] = recommend_members_for_role(
                 member_stats_list,
                 profile.role_key,
-                limit=min(limit_per_role, profile.invitation_limit),
-                excluded_member_names=excluded_member_names,
-                adjacent_assigned_member_names=nearby_assignments,
+                excluded_member_names=assigned_names,
+                nearby_assignments=nearby,
+                development_guidelines=guidelines,
+                excluded_member_name_patterns=excluded_member_name_patterns,
+                recent_activity_days=settings.recent_activity_days,
             )
 
         recommendations_by_meeting.append(
             MeetingRecommendations(
                 meeting_date=date.fromisoformat(meeting.date),
                 role_recommendations=role_recommendations,
+                assigned_members=assigned_by_role,
+                open_slots=open_slots,
             )
         )
 

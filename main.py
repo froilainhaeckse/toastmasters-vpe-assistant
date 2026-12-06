@@ -2,7 +2,6 @@ import csv
 import os
 import re
 import sys
-import textwrap
 from datetime import date, datetime
 from pathlib import Path
 
@@ -26,13 +25,13 @@ def print_help() -> None:
     print("Commands:")
     print("  /help, help            Show all available commands")
     print("  run                    Parse raw data and write processed CSV files")
-    print("  /stats [member name]   Show member statistics")
+    print("  /stats [member name] [--role ROLE]   Show member statistics")
     print("  /inactivity            Rank members by inactivity")
     print("  /radar                 List members with suggested contact reasons")
     print("  /focus                 Show top outreach priorities")
     print("  /newcomers             Show first-speech progress for new members")
     print("  /development           Show development overview for active members")
-    print("  /recommendations       Suggest members for key meeting roles")
+    print("  /recommendations [arguments] Suggest members for key meeting roles")
     print("  /coverage [arguments]  Check meeting coverage and missing role data")
     print("")
     print("Notes:")
@@ -456,6 +455,54 @@ def _print_stats_overview(member_stats_list, *, heading: str) -> None:
         print("  ".join(value.ljust(widths[index]) for index, value in enumerate(row)))
 
 
+def _role_key(value: str) -> str | None:
+    from src.toastmasters_vpe.roles import ROLE_MAP
+
+    aliases = {"tt_master": "table_topics_master"}
+    candidate = aliases.get(value.casefold(), value.casefold())
+    return candidate if candidate in ROLE_MAP.values() else None
+
+
+def _print_role_stats_overview(member_stats_list, role_key: str) -> None:
+    headers = [
+        "Name",
+        "Count",
+        "Last role",
+        "Days since",
+        "Next upcoming",
+    ]
+    rows = []
+    for member_stats in member_stats_list:
+        last_role = member_stats.last_role_date(role_key)
+        next_role = member_stats.first_upcoming_role_date(role_key)
+        days_since = (
+            (member_stats.as_of_date - last_role).days
+            if last_role is not None
+            else None
+        )
+        rows.append(
+            [
+                member_stats.member.name,
+                str(member_stats.count(role_key)),
+                last_role.strftime("%d.%m.%Y") if last_role else "—",
+                str(days_since) if days_since is not None else "—",
+                next_role.strftime("%d.%m.%Y") if next_role else "—",
+            ]
+        )
+
+    widths = [
+        max(len(header), *(len(row[index]) for row in rows))
+        for index, header in enumerate(headers)
+    ]
+    print(f"=== Role statistics: {role_key} ===")
+    print(f"Members included: {len(rows)}")
+    print("")
+    print("  ".join(header.ljust(widths[index]) for index, header in enumerate(headers)))
+    print("  ".join("-" * width for width in widths))
+    for row in rows:
+        print("  ".join(value.ljust(widths[index]) for index, value in enumerate(row)))
+
+
 def _milestone_status(member_stats, role_key: str) -> str:
     historical_date = member_stats.first_role_date(role_key)
     if historical_date is not None:
@@ -468,10 +515,33 @@ def _milestone_status(member_stats, role_key: str) -> str:
     return "Not recorded"
 
 
-def show_stats(name: str | None = None) -> int:
+def show_stats(name: str | None = None, *, role: str | None = None) -> int:
     from src.toastmasters_vpe.identity import normalize_member_name
+    from src.toastmasters_vpe.roles import ROLE_MAP
+
+    canonical_role = None
+    if role is not None:
+        canonical_role = _role_key(role)
+        if canonical_role is None:
+            available_roles = ", ".join(sorted(ROLE_MAP.values()))
+            print(
+                f"Invalid role '{role}'. Available roles: {available_roles}"
+            )
+            return 1
 
     _, _, _, all_member_stats = _load_data()
+
+    if canonical_role is not None:
+        active_members = sorted(
+            (
+                member_stats
+                for member_stats in all_member_stats
+                if member_stats.member.is_active
+            ),
+            key=lambda member_stats: member_stats.member.display_name.casefold(),
+        )
+        _print_role_stats_overview(active_members, canonical_role)
+        return 0
 
     if name is None:
         active_members = sorted(
@@ -628,6 +698,29 @@ def _parse_top_count(args: list[str], default: int = 5) -> int:
     sys.exit(1)
 
 
+def _parse_stats_args(args: list[str]) -> tuple[str | None, str | None]:
+    if not args:
+        return None, None
+
+    if args[0] == "--role":
+        if len(args) != 2:
+            print("Usage: /stats [member name] or /stats --role ROLE")
+            raise ValueError
+        return None, args[1]
+
+    if len(args) == 1 and args[0].startswith("--role="):
+        role = args[0].partition("=")[2]
+        if not role:
+            print("Usage: /stats [member name] or /stats --role ROLE")
+            raise ValueError
+        return None, role
+
+    if any(argument.startswith("--") for argument in args):
+        print("Usage: /stats [member name] or /stats --role ROLE")
+        raise ValueError
+    return " ".join(args), None
+
+
 def _format_date(value):
     return value.strftime("%d.%m.%Y") if value else "offen"
 
@@ -692,46 +785,268 @@ def show_newcomers():
         )
 
 
-def show_recommendations():
+def _parse_recommendation_args(args: list[str]) -> dict[str, object] | None:
+    options: dict[str, object] = {
+        "meeting_date": None,
+        "role_key": None,
+        "include_supporting": False,
+        "show_all": False,
+    }
+    index = 0
+    while index < len(args):
+        argument = args[index]
+        if argument == "--all":
+            options["show_all"] = True
+        elif argument == "--include-supporting":
+            options["include_supporting"] = True
+        elif argument in {"--date", "--role"}:
+            if index + 1 >= len(args):
+                print("Usage: /recommendations [--date YYYY-MM-DD] [--role ROLE] "
+                      "[--include-supporting] [--all]")
+                return None
+            value = args[index + 1]
+            if argument == "--date":
+                try:
+                    options["meeting_date"] = date.fromisoformat(value)
+                except ValueError:
+                    print(f"Invalid meeting date: {value}")
+                    return None
+            else:
+                options["role_key"] = value
+            index += 1
+        elif argument.startswith("--date="):
+            try:
+                options["meeting_date"] = date.fromisoformat(argument.partition("=")[2])
+            except ValueError:
+                print(f"Invalid meeting date: {argument.partition('=')[2]}")
+                return None
+        elif argument.startswith("--role="):
+            options["role_key"] = argument.partition("=")[2]
+        else:
+            print("Usage: /recommendations [--date YYYY-MM-DD] [--role ROLE] "
+                  "[--include-supporting] [--all]")
+            return None
+        index += 1
+    return options
+
+
+def show_recommendations(args: list[str] | None = None):
     from src.toastmasters_vpe.recommendations import (
-        ROLE_PROFILES,
+        ROLE_PROFILE_MAP,
         build_meeting_recommendations,
+        load_recommendation_settings,
     )
 
+    options = _parse_recommendation_args(args or [])
+    if options is None:
+        return
+
     _, meetings, _, all_member_stats = _load_data()
+    settings = load_recommendation_settings()
+    selected_role = options["role_key"]
+    if selected_role is not None:
+        if selected_role not in ROLE_PROFILE_MAP:
+            print(
+                f"Invalid role '{selected_role}'. Available roles: "
+                + ", ".join(sorted(ROLE_PROFILE_MAP))
+            )
+            return
+        if selected_role in settings.excluded_role_keys:
+            print(f"Role '{selected_role}' is excluded from recommendations.")
+            return
+        role_keys = (selected_role,)
+    else:
+        role_keys = settings.default_role_keys
+        if options["include_supporting"]:
+            role_keys = tuple(
+                dict.fromkeys(role_keys + settings.supporting_role_keys)
+            )
+        role_keys = tuple(
+            role_key
+            for role_key in role_keys
+            if role_key not in settings.excluded_role_keys
+        )
+
+    requested_date = options["meeting_date"]
+    if requested_date is None:
+        upcoming_dates = sorted(
+            date.fromisoformat(meeting.date)
+            for meeting in meetings.values()
+            if date.fromisoformat(meeting.date) >= date.today()
+        )
+        requested_date = upcoming_dates[0] if upcoming_dates else None
+
     meeting_recommendations = build_meeting_recommendations(
         all_member_stats,
         meetings,
+        meeting_date=requested_date,
+        role_keys=role_keys,
+        excluded_member_name_patterns=settings.excluded_member_name_patterns,
     )
 
     if not meeting_recommendations:
         print("No upcoming meetings found.")
         return
 
-    print("\n" + "=" * 72)
-    print("### EINLADUNGSEMPFEHLUNGEN FUER KOMMENDE CLUBABENDE ###")
-    print("=" * 72)
-    for meeting in meeting_recommendations:
-        print("\n" + "-" * 72)
-        print(f"### CLUBABEND: {meeting.meeting_date.strftime('%d.%m.%Y')} ###")
-        print("-" * 72)
-        if not meeting.role_recommendations:
-            print("*** Alle beruecksichtigten Rollen sind besetzt. ***")
+    def format_assignments(assignments):
+        formatted = []
+        for assignment in assignments:
+            assignment_date, role_name = assignment.split(" ", 1)
+            formatted.append(
+                f"{date.fromisoformat(assignment_date).strftime('%d.%m.%Y')} "
+                f"{role_name}"
+            )
+        return ", ".join(formatted) if formatted else "—"
+
+    def format_context(recommendation):
+        upcoming = set(recommendation.upcoming_assignments)
+        context = [
+            f"upcoming {assignment}"
+            for assignment in recommendation.upcoming_assignments
+        ]
+        context.extend(
+            f"adjacent {assignment}"
+            for assignment in recommendation.nearby_assignments
+            if assignment not in upcoming
+        )
+        return format_assignments(
+            tuple(item.split(" ", 1)[1] for item in context)
+        ) if not any(item.startswith("adjacent ") for item in context) else ", ".join(
+            item.split(" ", 1)[0]
+            + " "
+            + date.fromisoformat(item.split(" ", 2)[1]).strftime("%d.%m.%Y")
+            + " "
+            + item.split(" ", 2)[2]
+            for item in context
+        ) or "—"
+
+    def format_relevant_history(recommendation):
+        labels = {
+            "speeches": "speeches",
+            "evaluations": "evaluations",
+            "table_topics_master": "TTM",
+            "general_evaluator": "GE",
+        }
+        return ", ".join(
+            f"{labels.get(role_key, role_key)}={count}"
+            for role_key, count in recommendation.relevant_role_counts
+        ) or "—"
+
+    def format_activity(recommendation):
+        labels = {
+            "recent": "recent",
+            "less_recent": "less recent",
+            "none": "none recorded",
+        }
+        days = recommendation.days_since_any_role
+        return f"{days} ({labels[recommendation.activity_category]})" if days is not None else "— (none recorded)"
+
+    role_labels = {
+        "speaker": ("Speeches", "speech"),
+        "evaluator": ("Evaluations", "evaluation"),
+        "table_topics_master": ("TTM", "TTM"),
+        "toastmaster": ("Toastmaster", "Toastmaster"),
+        "general_evaluator": ("GE", "GE"),
+    }
+
+    def print_table(recommendations, *, category):
+        if not recommendations:
+            print("  No recorded experience or guideline match.")
+            return
+        if category == "rotation":
+            count_label, role_label = role_labels.get(
+                recommendations[0].role_key,
+                (recommendations[0].role_label, recommendations[0].role_label),
+            )
+            headers = [
+                "Name",
+                count_label,
+                f"Last {role_label}",
+                "Last any role",
+                "Scheduling",
+            ]
+            rows = [
+                [
+                    recommendation.member_name
+                    + (" (already scheduled)" if recommendation.upcoming_same_role else ""),
+                    str(recommendation.prior_role_count),
+                    str(recommendation.days_since_same_role)
+                    if recommendation.days_since_same_role is not None
+                    else "—",
+                    format_activity(recommendation),
+                    format_context(recommendation),
+                ]
+                for recommendation in recommendations
+            ]
+        else:
+            headers = [
+                "Name",
+                "Guideline",
+                "Relevant history",
+                "Last relevant role",
+                "Last any role",
+                "Scheduling",
+            ]
+            rows = [
+                [
+                    recommendation.member_name
+                    + (" (already scheduled)" if recommendation.upcoming_same_role else ""),
+                    recommendation.guideline_level or "—",
+                    format_relevant_history(recommendation),
+                    str(recommendation.days_since_relevant_role)
+                    if recommendation.days_since_relevant_role is not None
+                    else "—",
+                    format_activity(recommendation),
+                    format_context(recommendation),
+                ]
+                for recommendation in recommendations
+            ]
+        total = len(rows)
+        limit = len(rows) if options["show_all"] else settings.display_limit
+        visible_rows = rows[:limit]
+        widths = [
+            max(len(header), *(len(row[index]) for row in visible_rows))
+            for index, header in enumerate(headers)
+        ]
+        print("  " + "  ".join(
+            header.ljust(widths[index]) for index, header in enumerate(headers)
+        ))
+        print("  " + "  ".join("-" * width for width in widths))
+        for row in visible_rows:
+            print("  " + "  ".join(
+                value.ljust(widths[index]) for index, value in enumerate(row)
+            ))
+        if total > limit:
+            print(f"  ... {total - limit} additional candidates (use --all to show)")
+
+    meeting = meeting_recommendations[0]
+    print(f"=== Recommendations for {meeting.meeting_date.strftime('%d.%m.%Y')} ===")
+    print("Development candidates are sorted by guideline level, then name.")
+    print("Scheduling context is informational and does not indicate availability.")
+    for role_key in role_keys:
+        recommendations = meeting.role_recommendations.get(role_key)
+        if recommendations is None:
             continue
-        for profile in ROLE_PROFILES:
-            recommendations = meeting.role_recommendations.get(profile.role_key)
-            if recommendations is None:
-                continue
-            print(f"\n*** {profile.label.upper()} ***")
-            for index, recommendation in enumerate(recommendations, 1):
-                print(f"  [{index}] {recommendation.member_name}")
-                for line in textwrap.wrap(
-                    recommendation.rationale,
-                    width=88,
-                ):
-                    print(f"      {line}")
-            if not recommendations:
-                print("  Keine geeigneten Kandidat:innen gefunden.")
+        profile = ROLE_PROFILE_MAP[role_key]
+        print(
+            f"\n{profile.label} ({meeting.open_slots[role_key]} open slot(s))"
+        )
+        assigned = meeting.assigned_members.get(role_key, ())
+        print("Already assigned: " + (", ".join(assigned) if assigned else "none recorded"))
+        rotation = [
+            recommendation
+            for recommendation in recommendations
+            if recommendation.category == "rotation"
+        ]
+        development = [
+            recommendation
+            for recommendation in recommendations
+            if recommendation.category == "development"
+        ]
+        print("  Rotation")
+        print_table(rotation, category="rotation")
+        print("  Development")
+        print_table(development, category="development")
 
 
 def _parse_coverage_args(args: list[str]) -> tuple[date | None, date | None]:
@@ -879,7 +1194,13 @@ def dispatch(argv: list[str]) -> int:
         return 0
 
     if command == "stats":
-        return show_stats(" ".join(argv[1:]) if len(argv) > 1 else None)
+        try:
+            name, role = _parse_stats_args(argv[1:])
+        except ValueError:
+            return 1
+        if role is not None:
+            return show_stats(role=role)
+        return show_stats(name)
 
     if command == "inactivity":
         show_inactivity()
@@ -905,7 +1226,7 @@ def dispatch(argv: list[str]) -> int:
         return 0
 
     if command in {"recommendations", "recommend", "recs"}:
-        show_recommendations()
+        show_recommendations(argv[1:])
         return 0
 
     if command == "coverage":

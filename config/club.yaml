@@ -14,3 +14,92 @@ meeting_schedule:
 meeting_exceptions:
   cancelled: []
   additional: ["2026-03-03", "2026-12-23"]
+
+recommendations:
+  default_role_keys:
+    - speaker
+    - evaluator
+    - table_topics_master
+    - toastmaster
+    - general_evaluator
+  supporting_role_keys:
+    - timer
+    - grammarian
+    - listener
+    - ah_counter
+    - camera
+    - meet_and_greet
+    - humorist
+  excluded_role_keys:
+    - president
+  excluded_member_name_patterns:
+    - "^(gast|guest)\\b"
+  display_limit: 5
+  recent_activity_days: 90
+
+development_guidelines:
+  speaker:
+    basic: {}
+    preferred: {}
+
+  evaluator:
+    basic:
+      speeches: 1
+    preferred:
+      speeches: 2
+
+  table_topics_master:
+    basic:
+      speeches: 1
+    preferred:
+      speeches: 1
+      evaluations: 1
+
+  toastmaster:
+    basic:
+      speeches: 2
+    preferred:
+      speeches: 2
+      evaluations: 1
+      roles: [table_topics_master]
+
+  general_evaluator:
+    basic:
+      speeches: 1
+      evaluations: 1
+    preferred:
+      speeches: 1
+      evaluations: 1
+      any_roles: [toastmaster, table_topics_master]
+
+  timer:
+    basic: {}
+    preferred: {}
+
+  grammarian:
+    basic: {}
+    preferred: {}
+
+  humorist:
+    basic: {}
+    preferred: {}
+
+  president:
+    basic: {}
+    preferred: {}
+
+  meet_and_greet:
+    basic: {}
+    preferred: {}
+
+  listener:
+    basic: {}
+    preferred: {}
+
+  ah_counter:
+    basic: {}
+    preferred: {}
+
+  camera:
+    basic: {}
+    preferred: {}

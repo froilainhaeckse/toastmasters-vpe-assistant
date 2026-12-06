@@ -3,15 +3,20 @@ import unittest
 
 from src.toastmasters_vpe.models import Meeting, Member, RoleEntry
 from src.toastmasters_vpe.recommendations import (
+    ROLE_PROFILES,
     build_meeting_recommendations,
+    load_recommendation_settings,
     recommend_members_for_role,
 )
 from src.toastmasters_vpe.stats import build_member_stats
 
 
+AS_OF = date(2026, 12, 6)
+
+
 def role_entry(member_name: str, role_key: str, days_ago: int) -> RoleEntry:
     return RoleEntry(
-        date=(date.today() - timedelta(days=days_ago)).isoformat(),
+        date=(AS_OF - timedelta(days=days_ago)).isoformat(),
         role=role_key.replace("_", " ").title(),
         role_key=role_key,
         member_name=member_name,
@@ -19,535 +24,435 @@ def role_entry(member_name: str, role_key: str, days_ago: int) -> RoleEntry:
 
 
 class RecommendationTests(unittest.TestCase):
-    def test_speaker_recommendations_deprioritize_members_without_current_engagement(self):
-        members = [
-            Member(name="Formerly Active"),
-            Member(name="Currently Active"),
-        ]
-        entries = [
-            role_entry("Formerly Active", "timer", 160),
-            role_entry("Currently Active", "timer", 10),
-            role_entry("Currently Active", "speaker", 20),
-        ]
-
-        stats = build_member_stats(members, entries)
-        recommendations = recommend_members_for_role(stats, "speaker", limit=2)
-
-        self.assertEqual(
-            [recommendation.member_name for recommendation in recommendations],
-            ["Currently Active", "Formerly Active"],
-        )
-        self.assertEqual(recommendations[1].scoring.inactivity_adjustment, -2)
-
-    def test_recommendations_skip_inactive_members(self):
-        members = [
-            Member(name="Active Person"),
-            Member(name="Inactive Person", status="Inactive Member"),
-        ]
-        entries = [role_entry("Active Person", "timer", 10)]
-
-        stats = build_member_stats(members, entries)
-        recommendations = recommend_members_for_role(stats, "speaker", limit=3)
-
-        self.assertEqual([item.member_name for item in recommendations], ["Active Person"])
-
-    def test_speaker_recommendations_prioritize_new_members(self):
-        today = date.today()
-        members = [
-            Member(name="New Member", join_date=today - timedelta(days=30)),
-            Member(name="Longstanding Member", join_date=today - timedelta(days=700)),
-        ]
-        entries = [
-            role_entry("Longstanding Member", "timer", 10),
-        ]
-
-        stats = build_member_stats(members, entries)
-        recommendations = recommend_members_for_role(stats, "speaker")
-
-        self.assertEqual(
-            [recommendation.member_name for recommendation in recommendations],
-            ["New Member", "Longstanding Member"],
-        )
-        self.assertEqual(recommendations[0].scoring.newcomer_priority, 3)
-
-    def test_evaluator_requires_two_completed_speeches(self):
-        members = [Member(name="One Speech"), Member(name="Two Speeches")]
-        entries = [
-            role_entry("One Speech", "speaker", 20),
-            role_entry("One Speech", "timer", 10),
-            role_entry("Two Speeches", "speaker", 30),
-            role_entry("Two Speeches", "speaker", 20),
-            role_entry("Two Speeches", "timer", 10),
-        ]
-
-        stats = build_member_stats(members, entries)
-        recommendations = recommend_members_for_role(stats, "evaluator")
-
-        self.assertEqual([recommendation.member_name for recommendation in recommendations], ["Two Speeches"])
-
-    def test_toastmaster_requires_speaking_evaluation_and_broad_experience(self):
-        members = [
-            Member(name="Experienced"),
-            Member(name="Newcomer"),
-        ]
-        entries = [
-            role_entry("Experienced", "speaker", 90),
-            role_entry("Experienced", "evaluator", 70),
-            role_entry("Experienced", "timer", 60),
-            role_entry("Experienced", "grammarian", 50),
-            role_entry("Experienced", "table_topics_master", 35),
-        ]
-
-        stats = build_member_stats(members, entries)
-        recommendations = recommend_members_for_role(stats, "toastmaster", limit=3)
-
-        self.assertEqual([item.member_name for item in recommendations], ["Experienced"])
-
-    def test_evaluator_requires_speaking_experience_and_explains_fit(self):
-        members = [
-            Member(name="Speaker"),
-            Member(name="Role Holder"),
-        ]
-        entries = [
-            role_entry("Speaker", "speaker", 80),
-            role_entry("Speaker", "speaker", 70),
-            role_entry("Role Holder", "timer", 100),
-            role_entry("Role Holder", "grammarian", 90),
-        ]
-
-        stats = build_member_stats(members, entries)
-        recommendations = recommend_members_for_role(stats, "evaluator")
-
-        self.assertEqual([item.member_name for item in recommendations], ["Speaker"])
-        self.assertIn("eigene Rednerfahrung", recommendations[0].rationale)
-        self.assertIn("Erstmals Evaluator", recommendations[0].rationale)
-        self.assertIn("Letzte vergleichbare Rolle: bislang nie", recommendations[0].rationale)
-        self.assertIn("Aktivität der letzten 90 Tage", recommendations[0].rationale)
-
-    def test_recommendations_require_recorded_participation(self):
-        members = [
-            Member(name="Participated"),
-            Member(name="No History"),
-        ]
-        entries = [role_entry("Participated", "timer", 10)]
-
-        stats = build_member_stats(members, entries)
-        recommendations = recommend_members_for_role(stats, "speaker")
-
-        self.assertEqual([item.member_name for item in recommendations], ["Participated"])
-
-    def test_recommendations_use_development_rotation_and_engagement_tiers(self):
-        members = [
-            Member(name="First Evaluator"),
-            Member(name="Overcommitted Evaluator"),
-        ]
-        entries = [
-            role_entry("First Evaluator", "speaker", 100),
-            role_entry("First Evaluator", "speaker", 90),
-            role_entry("First Evaluator", "timer", 10),
-            role_entry("Overcommitted Evaluator", "speaker", 200),
-            role_entry("Overcommitted Evaluator", "speaker", 190),
-            role_entry("Overcommitted Evaluator", "timer", 1),
-            role_entry("Overcommitted Evaluator", "grammarian", 2),
-            role_entry("Overcommitted Evaluator", "ah_counter", 3),
-            role_entry("Overcommitted Evaluator", "listener", 4),
-        ]
-
-        stats = build_member_stats(members, entries)
-        recommendations = recommend_members_for_role(stats, "evaluator")
-
-        self.assertEqual(recommendations[0].member_name, "First Evaluator")
-        self.assertEqual(recommendations[0].scoring.development_priority, 3)
-        self.assertEqual(recommendations[0].scoring.rotation_priority, 0)
-        self.assertEqual(recommendations[0].scoring.engagement_adjustment, 0)
-        self.assertEqual(recommendations[0].scoring.total_score, 3)
-        self.assertEqual(recommendations[1].scoring.engagement_adjustment, -1)
-        self.assertIn("Eignungswert: Entwicklung 3/3", recommendations[0].rationale)
-
-    def test_recommendations_prioritize_development_over_role_rotation(self):
-        members = [
-            Member(name="Development Candidate"),
-            Member(name="Rotation Candidate"),
-        ]
-        entries = [
-            role_entry("Development Candidate", "speaker", 30),
-            role_entry("Development Candidate", "speaker", 20),
-            role_entry("Rotation Candidate", "speaker", 30),
-            role_entry("Rotation Candidate", "speaker", 20),
-            role_entry("Rotation Candidate", "evaluator", 200),
-        ]
-
-        stats = build_member_stats(members, entries)
-        recommendations = recommend_members_for_role(stats, "evaluator")
-
-        self.assertEqual(
-            [recommendation.member_name for recommendation in recommendations],
-            ["Development Candidate", "Rotation Candidate"],
-        )
-
-    def test_evaluator_requires_a_speech_in_the_last_24_months(self):
-        members = [
-            Member(name="Recent Speaker"),
-            Member(name="Former Speaker"),
-        ]
-        entries = [
-            role_entry("Recent Speaker", "speaker", 700),
-            role_entry("Recent Speaker", "speaker", 600),
-            role_entry("Recent Speaker", "timer", 10),
-            role_entry("Former Speaker", "speaker", 800),
-            role_entry("Former Speaker", "speaker", 790),
-            role_entry("Former Speaker", "timer", 10),
-        ]
-
-        stats = build_member_stats(members, entries)
-        recommendations = recommend_members_for_role(stats, "evaluator")
-
-        self.assertEqual([item.member_name for item in recommendations], ["Recent Speaker"])
-
-    def test_general_evaluator_requires_recent_leadership_experience(self):
-        members = [
-            Member(name="Ready"),
-            Member(name="No Recent Leadership"),
-        ]
-        entries = [
-            *(role_entry("Ready", "evaluator", days) for days in (100, 90, 80)),
-            role_entry("Ready", "toastmaster", 60),
-            role_entry("Ready", "timer", 50),
-            *(
-                role_entry("No Recent Leadership", "evaluator", days)
-                for days in (100, 90, 80)
-            ),
-            role_entry("No Recent Leadership", "toastmaster", 400),
-            role_entry("No Recent Leadership", "timer", 50),
-        ]
-
-        stats = build_member_stats(members, entries)
-        recommendations = recommend_members_for_role(stats, "general_evaluator")
-
-        self.assertEqual([item.member_name for item in recommendations], ["Ready"])
-
-    def test_leadership_roles_have_a_two_meeting_cooldown(self):
-        meeting_dates = [
-            date.today() + timedelta(days=7 * index)
-            for index in range(1, 4)
-        ]
-        meetings = {
-            meeting_date.isoformat(): Meeting(date=meeting_date.isoformat())
-            for meeting_date in meeting_dates
-        }
-        for meeting in meetings.values():
-            for role_key, slot_count in (
-                ("speaker", 3),
-                ("evaluator", 3),
-                ("table_topics_master", 1),
-                ("general_evaluator", 1),
-                ("timer", 1),
-                ("grammarian", 1),
-            ):
-                for slot in range(slot_count):
-                    meeting.add_role(
-                        RoleEntry(
-                            date=meeting.date,
-                            role=role_key,
-                            role_key=role_key,
-                            member_name=f"{meeting.date}-{role_key}-{slot}",
-                        )
-                    )
-
-        first_meeting = meetings[meeting_dates[0].isoformat()]
-        first_meeting.add_role(
-            RoleEntry(
-                date=first_meeting.date,
-                role="toastmaster",
-                role_key="toastmaster",
-                member_name="Leader",
-            )
-        )
-        members = [Member(name="Leader"), Member(name="Backup")]
-        entries = [
-            role_entry(name, "speaker", 120)
-            for name in ("Leader", "Backup")
-        ] + [
-            role_entry(name, "evaluator", 110)
-            for name in ("Leader", "Backup")
-        ] + [
-            role_entry(name, "timer", 100)
-            for name in ("Leader", "Backup")
-        ] + [
-            role_entry(name, "grammarian", 90)
-            for name in ("Leader", "Backup")
-        ] + [
-            role_entry(name, "table_topics_master", 80)
-            for name in ("Leader", "Backup")
-        ]
-        stats = build_member_stats(members, entries)
-
-        recommendations = build_meeting_recommendations(stats, meetings)
-        recommended_toastmasters = [
-            recommendation.member_name
-            for meeting in recommendations
-            for recommendation in meeting.role_recommendations.get("toastmaster", [])
-        ]
-
-        self.assertEqual(recommended_toastmasters.count("Leader"), 0)
-
-    def test_adjacent_meeting_assignment_uses_an_alternative_candidate(self):
-        first_date = date.today() + timedelta(days=7)
-        second_date = date.today() + timedelta(days=14)
-        first_meeting = Meeting(date=first_date.isoformat())
-        second_meeting = Meeting(date=second_date.isoformat())
-        self._fill_roles_except(first_meeting, "timer")
-        self._fill_roles_except(second_meeting, None)
-        second_meeting.add_role(
-            RoleEntry(
-                date=second_meeting.date,
-                role="speaker",
-                role_key="speaker",
-                member_name="Ada",
-            )
-        )
-        members = [Member(name="Ada"), Member(name="Ben")]
-        entries = [
-            role_entry("Ada", "timer", 200),
-            role_entry("Ada", "speaker", 10),
-            role_entry("Ben", "timer", 100),
-            role_entry("Ben", "speaker", 10),
-        ]
-        stats = build_member_stats(members, entries)
-
-        recommendations = build_meeting_recommendations(
-            stats,
-            {
-                first_meeting.date: first_meeting,
-                second_meeting.date: second_meeting,
-            },
-        )
-
-        self.assertEqual(
-            recommendations[0].role_recommendations["timer"][0].member_name,
-            "Ada",
-        )
-        self.assertEqual(
-            recommendations[0].role_recommendations["timer"][0]
-            .scoring.engagement_adjustment,
-            -1,
-        )
-        self.assertIn(
-            "Ben",
-            [
-                recommendation.member_name
-                for recommendation in recommendations[0].role_recommendations["timer"]
-            ],
-        )
-
-    def test_adjacent_meeting_assignment_falls_back_when_no_alternative_exists(self):
-        first_date = date.today() + timedelta(days=7)
-        second_date = date.today() + timedelta(days=14)
-        first_meeting = Meeting(date=first_date.isoformat())
-        second_meeting = Meeting(date=second_date.isoformat())
-        self._fill_roles_except(first_meeting, "timer")
-        self._fill_roles_except(second_meeting, None)
-        second_meeting.add_role(
-            RoleEntry(
-                date=second_meeting.date,
-                role="speaker",
-                role_key="speaker",
-                member_name="Ada",
-            )
-        )
+    def test_supporting_role_experience_without_speech_is_not_ttm_development(self):
+        members = [Member(name="New Member")]
         stats = build_member_stats(
-            [Member(name="Ada")],
-            [
-                role_entry("Ada", "timer", 200),
-                role_entry("Ada", "speaker", 10),
-            ],
+            members,
+            [role_entry("New Member", "timer", 30)],
+            as_of_date=AS_OF,
         )
 
-        recommendations = build_meeting_recommendations(
-            stats,
-            {
-                first_meeting.date: first_meeting,
-                second_meeting.date: second_meeting,
-            },
-        )
+        recommendations = recommend_members_for_role(stats, "table_topics_master")
 
-        self.assertEqual(
-            [
-                recommendation.member_name
-                for recommendation in recommendations[0].role_recommendations["timer"]
-            ],
-            ["Ada"],
-        )
+        self.assertEqual(recommendations, [])
 
-    def test_invitation_mode_allows_candidates_for_multiple_roles(self):
-        meeting_date = date.today() + timedelta(days=7)
-        meeting = Meeting(date=meeting_date.isoformat())
-        self._fill_roles_except(meeting, {"timer", "grammarian"})
+    def test_one_speech_meets_basic_evaluator_guideline(self):
+        members = [Member(name="One Speech")]
         stats = build_member_stats(
-            [Member(name="Ada")],
+            members,
+            [role_entry("One Speech", "speaker", 30)],
+            as_of_date=AS_OF,
+        )
+
+        recommendations = recommend_members_for_role(stats, "evaluator")
+
+        self.assertEqual([item.member_name for item in recommendations], ["One Speech"])
+        self.assertEqual(recommendations[0].category, "development")
+        self.assertEqual(recommendations[0].guideline_level, "basic")
+        self.assertEqual(recommendations[0].relevant_role_counts, (("speeches", 1),))
+        self.assertEqual(recommendations[0].days_since_relevant_role, 30)
+
+    def test_empty_guideline_is_basic_not_preferred(self):
+        members = [Member(name="New Member")]
+        stats = build_member_stats(members, [], as_of_date=AS_OF)
+
+        recommendations = recommend_members_for_role(stats, "timer")
+
+        self.assertEqual(recommendations[0].guideline_level, "basic")
+
+    def test_guest_placeholder_is_excluded_without_losing_role_history(self):
+        members = [Member(name="Gast BRK"), Member(name="Active Member")]
+        stats = build_member_stats(
+            members,
             [
-                role_entry("Ada", "timer", 100),
-                role_entry("Ada", "grammarian", 100),
-                role_entry("Ada", "speaker", 10),
+                role_entry("Gast BRK", "speaker", 30),
+                role_entry("Active Member", "speaker", 30),
             ],
+            as_of_date=AS_OF,
         )
 
-        recommendations = build_meeting_recommendations(
+        recommendations = recommend_members_for_role(
             stats,
-            {meeting.date: meeting},
-        )[0].role_recommendations
-
-        self.assertEqual(
-            [item.member_name for item in recommendations["timer"]],
-            ["Ada"],
-        )
-        self.assertEqual(
-            [item.member_name for item in recommendations["grammarian"]],
-            ["Ada"],
+            "speaker",
+            excluded_member_name_patterns=(r"^(gast|guest)\b",),
         )
 
-    def test_tier_c_fallback_uses_experience_then_recent_workload(self):
+        self.assertEqual([item.member_name for item in recommendations], ["Active Member"])
+        self.assertEqual(stats[0].count("speaker"), 1)
+
+    def test_two_speeches_meet_preferred_evaluator_guideline(self):
+        members = [Member(name="Two Speeches")]
+        stats = build_member_stats(
+            members,
+            [
+                role_entry("Two Speeches", "speaker", 30),
+                role_entry("Two Speeches", "speaker", 20),
+            ],
+            as_of_date=AS_OF,
+        )
+
+        recommendations = recommend_members_for_role(stats, "evaluator")
+
+        self.assertEqual(recommendations[0].guideline_level, "preferred")
+
+    def test_speech_and_evaluation_can_suggest_toastmaster_without_ttm(self):
+        members = [Member(name="Leadership Candidate")]
+        stats = build_member_stats(
+            members,
+            [
+                role_entry("Leadership Candidate", "speaker", 30),
+                role_entry("Leadership Candidate", "speaker", 20),
+                role_entry("Leadership Candidate", "evaluator", 10),
+            ],
+            as_of_date=AS_OF,
+        )
+
+        recommendations = recommend_members_for_role(stats, "toastmaster")
+
+        self.assertEqual([item.member_name for item in recommendations], ["Leadership Candidate"])
+        self.assertEqual(recommendations[0].guideline_level, "basic")
+
+    def test_existing_role_experience_is_rotation_even_without_other_milestones(self):
+        members = [Member(name="Experienced Toastmaster")]
+        stats = build_member_stats(
+            members,
+            [role_entry("Experienced Toastmaster", "toastmaster", 200)],
+            as_of_date=AS_OF,
+        )
+
+        recommendations = recommend_members_for_role(stats, "toastmaster")
+
+        self.assertEqual(recommendations[0].category, "rotation")
+        self.assertEqual(recommendations[0].prior_role_count, 1)
+
+    def test_rotation_candidates_are_sorted_by_time_since_selected_role(self):
         members = [
-            Member(name="Low Workload"),
-            Member(name="High Workload"),
+            Member(name="Recent Rotation"),
+            Member(name="Long Ago Rotation"),
         ]
-        entries = [
-            role_entry("Low Workload", "timer", 60),
-            role_entry("Low Workload", "timer", 200),
-            role_entry("Low Workload", "timer", 210),
-            role_entry("High Workload", "timer", 10),
-            role_entry("High Workload", "timer", 20),
-            role_entry("High Workload", "timer", 30),
-        ]
-        stats = build_member_stats(members, entries)
+        stats = build_member_stats(
+            members,
+            [
+                role_entry("Recent Rotation", "timer", 30),
+                role_entry("Long Ago Rotation", "timer", 200),
+            ],
+            as_of_date=AS_OF,
+        )
 
         recommendations = recommend_members_for_role(stats, "timer")
 
         self.assertEqual(
             [item.member_name for item in recommendations],
-            ["Low Workload", "High Workload"],
+            ["Recent Rotation", "Long Ago Rotation"],
         )
-        self.assertTrue(
-            all(
-                item.selection_basis == "experience_fallback"
-                for item in recommendations
-            )
-        )
-        self.assertIn("Entwicklungs-Tier A oder B", recommendations[0].rationale)
 
-
-    @staticmethod
-    def _fill_roles_except(
-        meeting: Meeting,
-        roles_to_leave_open: str | set[str] | None,
-    ) -> None:
-        if isinstance(roles_to_leave_open, str):
-            roles_to_leave_open = {roles_to_leave_open}
-        elif roles_to_leave_open is None:
-            roles_to_leave_open = set()
-
-        for role_key, slot_count in (
-            ("speaker", 3),
-            ("evaluator", 3),
-            ("table_topics_master", 1),
-            ("toastmaster", 1),
-            ("general_evaluator", 1),
-            ("timer", 1),
-            ("grammarian", 1),
-        ):
-            if role_key in roles_to_leave_open:
-                continue
-            for slot in range(slot_count):
-                meeting.add_role(
-                    RoleEntry(
-                        date=meeting.date,
-                        role=role_key,
-                        role_key=role_key,
-                        member_name=f"{meeting.date}-{role_key}-{slot}",
-                    )
-                )
-
-    def test_meeting_recommendations_exclude_signed_up_members(self):
-        meeting_date = date.today() + timedelta(days=7)
+    def test_recent_activity_precedes_less_recent_rotation(self):
         members = [
-            Member(name="Scheduled Speaker"),
-            Member(name="Ada"),
-            Member(name="Ben"),
-            Member(name="Cora"),
-            Member(name="Dan"),
-            Member(name="Eve"),
-            Member(name="Finn"),
-            Member(name="Gail"),
-            Member(name="Hugo"),
+            Member(name="Recent Role Activity"),
+            Member(name="Less Recent Role Activity"),
         ]
-        entries = [
-            role_entry(member.name, "timer", 120)
-            for member in members
-            if member.name != "Scheduled Speaker"
-        ]
-        scheduled_speech = RoleEntry(
-            date=meeting_date.isoformat(),
-            role="Redner/-in",
-            role_key="speaker",
-            member_name="Scheduled Speaker",
-        )
-        meeting = Meeting(date=meeting_date.isoformat())
-        meeting.add_role(scheduled_speech)
-        stats = build_member_stats(members, entries + [scheduled_speech])
-
-        recommendations = build_meeting_recommendations(
-            stats,
-            {meeting.date: meeting},
-            limit_per_role=1,
+        stats = build_member_stats(
+            members,
+            [
+                role_entry("Recent Role Activity", "timer", 200),
+                role_entry("Recent Role Activity", "speaker", 30),
+                role_entry("Less Recent Role Activity", "timer", 200),
+                role_entry("Less Recent Role Activity", "speaker", 120),
+            ],
+            as_of_date=AS_OF,
         )
 
-        self.assertEqual(len(recommendations), 1)
-        suggested_names = {
-            recommendation.member_name
-            for role_recommendations in recommendations[0].role_recommendations.values()
-            for recommendation in role_recommendations
-        }
-        self.assertNotIn("Scheduled Speaker", suggested_names)
-
-    def test_meeting_recommendations_skip_past_meetings(self):
-        past_meeting = Meeting(date=(date.today() - timedelta(days=1)).isoformat())
-        future_meeting = Meeting(date=(date.today() + timedelta(days=1)).isoformat())
-        stats = build_member_stats([Member(name="Ada")], [])
-
-        recommendations = build_meeting_recommendations(
-            stats,
-            {
-                past_meeting.date: past_meeting,
-                future_meeting.date: future_meeting,
-            },
-        )
+        recommendations = recommend_members_for_role(stats, "timer")
 
         self.assertEqual(
-            [item.meeting_date for item in recommendations],
-            [date.today() + timedelta(days=1)],
+            [item.member_name for item in recommendations],
+            ["Recent Role Activity", "Less Recent Role Activity"],
+        )
+        self.assertEqual(recommendations[0].activity_category, "recent")
+        self.assertEqual(recommendations[1].activity_category, "less_recent")
+
+    def test_role_order_is_preserved_within_recent_activity_group(self):
+        members = [
+            Member(name="Recent Timer Long Ago"),
+            Member(name="Recent Timer Recently"),
+        ]
+        stats = build_member_stats(
+            members,
+            [
+                role_entry("Recent Timer Long Ago", "timer", 80),
+                role_entry("Recent Timer Recently", "timer", 20),
+            ],
+            as_of_date=AS_OF,
         )
 
-    def test_meeting_recommendations_skip_filled_speaker_slots(self):
-        meeting_date = date.today() + timedelta(days=7)
+        recommendations = recommend_members_for_role(stats, "timer")
+
+        self.assertEqual(
+            [item.member_name for item in recommendations],
+            ["Recent Timer Long Ago", "Recent Timer Recently"],
+        )
+
+    def test_speech_counts_as_recent_general_role_activity(self):
+        members = [Member(name="Recent Speaker")]
+        stats = build_member_stats(
+            members,
+            [role_entry("Recent Speaker", "speaker", 30)],
+            as_of_date=AS_OF,
+        )
+
+        recommendations = recommend_members_for_role(stats, "evaluator")
+
+        self.assertEqual(recommendations[0].activity_category, "recent")
+        self.assertEqual(recommendations[0].days_since_any_role, 30)
+
+    def test_recent_activity_threshold_can_be_overridden(self):
+        members = [Member(name="Older Speaker")]
+        stats = build_member_stats(
+            members,
+            [role_entry("Older Speaker", "speaker", 30)],
+            as_of_date=AS_OF,
+        )
+
+        recommendations = recommend_members_for_role(
+            stats,
+            "evaluator",
+            recent_activity_days=20,
+        )
+
+        self.assertEqual(recommendations[0].activity_category, "less_recent")
+
+    def test_upcoming_assignment_does_not_make_member_recently_active(self):
+        members = [Member(name="Upcoming Only")]
+        entries = [
+            RoleEntry(
+                date="2026-12-20",
+                role="Speaker",
+                role_key="speaker",
+                member_name="Upcoming Only",
+            )
+        ]
+        stats = build_member_stats(members, entries, as_of_date=AS_OF)
+
+        recommendations = recommend_members_for_role(stats, "speaker")
+
+        self.assertEqual(recommendations[0].activity_category, "none")
+        self.assertIsNone(recommendations[0].days_since_any_role)
+
+    def test_member_without_roles_remains_development_candidate(self):
+        members = [Member(name="New Member")]
+        stats = build_member_stats(members, [], as_of_date=AS_OF)
+
+        recommendations = recommend_members_for_role(stats, "speaker")
+
+        self.assertEqual([item.member_name for item in recommendations], ["New Member"])
+        self.assertEqual(recommendations[0].activity_category, "none")
+
+    def test_upcoming_roles_do_not_count_as_experience(self):
+        members = [Member(name="Upcoming Only")]
+        entries = [
+            RoleEntry(
+                date="2026-12-20",
+                role="Evaluator",
+                role_key="evaluator",
+                member_name="Upcoming Only",
+            )
+        ]
+        stats = build_member_stats(members, entries, as_of_date=AS_OF)
+
+        recommendations = recommend_members_for_role(stats, "evaluator")
+
+        self.assertEqual(recommendations, [])
+
+    def test_assigned_members_are_separate_from_primary_suggestions(self):
+        meeting_date = date(2026, 12, 20)
         meeting = Meeting(date=meeting_date.isoformat())
+        assigned = RoleEntry(
+            date=meeting.date,
+            role="Speaker",
+            role_key="speaker",
+            member_name="Already Assigned",
+        )
+        meeting.add_role(assigned)
+        members = [
+            Member(name="Already Assigned"),
+            Member(name="Rotation Candidate"),
+        ]
+        stats = build_member_stats(
+            members,
+            [
+                assigned,
+                role_entry("Already Assigned", "speaker", 100),
+                role_entry("Rotation Candidate", "speaker", 200),
+            ],
+            as_of_date=AS_OF,
+        )
+
+        result = build_meeting_recommendations(
+            stats,
+            {meeting.date: meeting},
+            as_of_date=AS_OF,
+        )[0]
+
+        self.assertEqual(result.assigned_members["speaker"], ("Already Assigned",))
+        self.assertNotIn(
+            "Already Assigned",
+            [item.member_name for item in result.role_recommendations["speaker"]],
+        )
+
+    def test_adjacent_assignments_are_visible_as_context(self):
+        previous = Meeting(date="2026-12-05")
+        target = Meeting(date="2026-12-20")
+        following = Meeting(date="2026-12-27")
+        previous.add_role(
+            RoleEntry(
+                date=previous.date,
+                role="Speaker",
+                role_key="speaker",
+                member_name="Candidate",
+            )
+        )
+        following.add_role(
+            RoleEntry(
+                date=following.date,
+                role="Evaluator",
+                role_key="evaluator",
+                member_name="Candidate",
+            )
+        )
+        members = [Member(name="Candidate")]
+        stats = build_member_stats(
+            members,
+            [role_entry("Candidate", "timer", 200)],
+            as_of_date=AS_OF,
+        )
+
+        result = build_meeting_recommendations(
+            stats,
+            {
+                previous.date: previous,
+                target.date: target,
+                following.date: following,
+            },
+            as_of_date=AS_OF,
+        )[0]
+        timer_candidate = result.role_recommendations["timer"][0]
+
+        self.assertEqual(
+            timer_candidate.nearby_assignments,
+            ("2026-12-05 Speaker", "2026-12-27 Evaluator"),
+        )
+
+    def test_inactive_members_are_not_recommended(self):
+        members = [
+            Member(name="Active Person"),
+            Member(name="Inactive Person", status="Inactive Member"),
+        ]
+        stats = build_member_stats(
+            members,
+            [
+                role_entry("Active Person", "timer", 30),
+                role_entry("Inactive Person", "timer", 30),
+            ],
+            as_of_date=AS_OF,
+        )
+
+        recommendations = recommend_members_for_role(stats, "timer")
+
+        self.assertEqual([item.member_name for item in recommendations], ["Active Person"])
+
+    def test_meeting_recommendations_skip_past_meetings_and_filled_slots(self):
+        past = Meeting(date="2026-12-01")
+        future = Meeting(date="2026-12-20")
         for name in ("Ada", "Ben", "Cora"):
-            meeting.add_role(
+            future.add_role(
                 RoleEntry(
-                    date=meeting.date,
-                    role="Redner/-in",
+                    date=future.date,
+                    role="Speaker",
                     role_key="speaker",
                     member_name=name,
                 )
             )
         members = [Member(name=name) for name in ("Ada", "Ben", "Cora", "Dan")]
-        stats = build_member_stats(members, meeting.role_entries)
+        stats = build_member_stats(members, future.role_entries, as_of_date=AS_OF)
 
         recommendations = build_meeting_recommendations(
             stats,
-            {meeting.date: meeting},
+            {past.date: past, future.date: future},
+            as_of_date=AS_OF,
         )
 
-        self.assertNotIn(
+        self.assertEqual([item.meeting_date for item in recommendations], [date.fromisoformat(future.date)])
+        self.assertNotIn("speaker", recommendations[0].role_recommendations)
+
+    def test_meeting_recommendations_can_select_date_and_roles(self):
+        first = Meeting(date="2026-12-20")
+        second = Meeting(date="2027-01-03")
+        members = [Member(name="Candidate")]
+        stats = build_member_stats(
+            members,
+            [role_entry("Candidate", "speaker", 30)],
+            as_of_date=AS_OF,
+        )
+
+        recommendations = build_meeting_recommendations(
+            stats,
+            {first.date: first, second.date: second},
+            as_of_date=AS_OF,
+            meeting_date=date(2027, 1, 3),
+            role_keys=("evaluator",),
+        )
+
+        self.assertEqual([item.meeting_date for item in recommendations], [date(2027, 1, 3)])
+        self.assertEqual(set(recommendations[0].role_recommendations), {"evaluator"})
+
+    def test_recommendation_settings_define_default_scope_and_limit(self):
+        settings = load_recommendation_settings()
+
+        self.assertEqual(
+            settings.default_role_keys,
+            (
+                "speaker",
+                "evaluator",
+                "table_topics_master",
+                "toastmaster",
+                "general_evaluator",
+            ),
+        )
+        self.assertEqual(settings.display_limit, 5)
+        self.assertEqual(settings.recent_activity_days, 90)
+        self.assertIn("president", settings.excluded_role_keys)
+
+    def test_recommendation_output_contains_no_suitability_scores(self):
+        members = [Member(name="Rotation Candidate")]
+        stats = build_member_stats(
+            members,
+            [role_entry("Rotation Candidate", "timer", 200)],
+            as_of_date=AS_OF,
+        )
+
+        recommendation = recommend_members_for_role(stats, "timer")[0]
+
+        self.assertFalse(hasattr(recommendation, "suitability_score"))
+        self.assertFalse(hasattr(recommendation, "scoring"))
+
+    def test_role_profiles_cover_recognised_roles(self):
+        recognised_roles = {
+            "meet_and_greet",
+            "president",
+            "humorist",
+            "toastmaster",
+            "timer",
+            "grammarian",
+            "listener",
+            "ah_counter",
+            "camera",
             "speaker",
-            recommendations[0].role_recommendations,
+            "table_topics_master",
+            "general_evaluator",
+            "evaluator",
+        }
+
+        self.assertEqual(
+            {profile.role_key for profile in ROLE_PROFILES},
+            recognised_roles,
         )
